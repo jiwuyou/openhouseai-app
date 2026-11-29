@@ -121,7 +121,18 @@ for apk in "${apks[@]}"; do
     || { printf 'APK version mismatch: expected=%s/%s actual=%s/%s (%s)\n' \
       "$expected_version_code" "$expected_version_name" "$version_code" "$version_name" "$apk" >&2; exit 1; }
   icon_path="$(sed -n "s/^application:.* icon='\([^']*\)'.*/\1/p" <<<"$badging" | head -n 1)"
-  icon_file="${icon_path##*/}"
+  icon_id="$("$aapt" dump xmltree "$apk" AndroidManifest.xml \
+    | awk '/E: application / { in_app=1; next } in_app && /A: android:icon/ {
+        if (match($0, /@0x[0-9a-fA-F]+/)) {
+          print substr($0, RSTART + 1, RLENGTH - 1)
+          exit
+        }
+      }')"
+  icon_resource="$("$aapt" dump resources "$apk" \
+    | awk -v id="$icon_id" '$1 == "spec" && $2 == "resource" && $3 == id { print $4; exit }')"
+  icon_file="${icon_resource##*/}"
+  icon_file="${icon_file%:}"
+
   [[ "${icon_file%.*}" == "$expected_icon_name" ]] \
     || { printf 'APK launcher icon mismatch: expected=%s actual=%s (%s)\n' \
       "$expected_icon_name" "$icon_path" "$apk" >&2; exit 1; }
