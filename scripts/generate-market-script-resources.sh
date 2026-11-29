@@ -141,7 +141,8 @@ add_script_resource openhouse-inspect-control-plane "$script_version" openhouse-
 runtime_stage="$work_dir/runtime"
 runtime_archive="$generated/resources/openhouse-runtime/$runtime_version/runtime-aarch64.tgz"
 mkdir -p "$runtime_stage" "$(dirname "$runtime_archive")"
-tar -xzf "$payload_dir/runtime-aarch64.tgz" -C "$runtime_stage" --no-same-owner
+# Preserve archived mode bits in the private staging directory despite umask 077.
+tar -xzf "$payload_dir/runtime-aarch64.tgz" -C "$runtime_stage" --no-same-owner --same-permissions
 rm -rf "$runtime_stage/payload/preinstalled-packages"
 install -m 0755 "$runtime_register_source" \
   "$runtime_stage/scripts/register-service.sh"
