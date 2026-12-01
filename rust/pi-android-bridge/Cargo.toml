@@ -9,6 +9,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 async-trait = "0.1.89"
+async-stream = "0.3.6"
+futures-util = { version = "0.3.32", default-features = false }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2"
 asupersync = { version = "0.3.4", default-features = false, features = ["tls-webpki-roots"] }
 futures = "0.3.32"
 jni = "0.21.1"

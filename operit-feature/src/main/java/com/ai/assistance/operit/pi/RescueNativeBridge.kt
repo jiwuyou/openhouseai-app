@@ -10,6 +10,9 @@ object RescueNativeBridge {
 
     external fun nativePrompt(chatId: String, prompt: String, requestId: String): String
 
+    /** Passes the account grant only to this Pi turn, never to the persisted session config. */
+    external fun nativePromptAccount(chatId: String, prompt: String, requestId: String, grant: String): String
+
     /** Sends a text prompt plus a JSON array of inline image blocks. */
     external fun nativePromptWithContent(
         chatId: String,

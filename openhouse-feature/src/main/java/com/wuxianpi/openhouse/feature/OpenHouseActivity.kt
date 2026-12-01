@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -177,10 +179,17 @@ class OpenHouseActivity : AppCompatActivity() {
         residency.onReturn()
     }
 
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return powerManager.isIgnoringBatteryOptimizations(packageName)
+    }
+
     override fun onResume() {
         super.onResume()
         refreshRescueState()
         refreshSetupAttention()
+        if (::firstUseGuideOverlay.isInitialized) firstUseGuideOverlay.refreshStatus()
         if (workspaceNavigator.current is WorkspaceDestination.Component && !webMountGate.isPending) webPagePool.onResume()
         else activeWorkspaceContent?.onResume()
         floatingWebViewHost.onResume()
@@ -294,9 +303,26 @@ class OpenHouseActivity : AppCompatActivity() {
                 override fun openDeepSeekApiKeys() = openDeepSeekApiKeysPage()
                 override fun openDeepSeekUsage() = openDeepSeekUsagePage()
                 override fun openDeepSeekRecharge() = openDeepSeekRechargePage()
-                override fun openRescue(apiKey: String) {
+                override fun openRescue() {
                     firstUseGuideOverlay.hide()
-                    host.launchAiModeWithDeepSeekApiKey(this@OpenHouseActivity, apiKey)
+                    host.launchRescueAccountLogin(this@OpenHouseActivity)
+                }
+                override fun isBackgroundRunningAllowed(): Boolean = isIgnoringBatteryOptimizations()
+                override fun requestBackgroundRunning() {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || isIgnoringBatteryOptimizations()) {
+                        firstUseGuideOverlay.refreshStatus()
+                        return
+                    }
+                    val request = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    runCatching { startActivity(request) }
+                        .onFailure {
+                            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                                .onFailure {
+                                    Toast.makeText(this@OpenHouseActivity, "无法打开系统电池优化设置；仍可继续前台使用。", Toast.LENGTH_LONG).show()
+                                }
+                        }
                 }
                 override fun onDismissGuide() = Unit
             },

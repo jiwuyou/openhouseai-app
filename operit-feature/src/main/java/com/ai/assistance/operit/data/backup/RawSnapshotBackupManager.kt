@@ -1,5 +1,7 @@
 package com.ai.assistance.operit.data.backup
 
+import com.ai.assistance.operit.rescue.account.AccountSnapshotPolicy
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountCredentialStore
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -269,6 +271,8 @@ object RawSnapshotBackupManager {
                 mkdirs()
             }
 
+            var restoringAccount = false
+            val accountStore by lazy { RescueDeepSeekAccountCredentialStore(context) }
             try {
                 AppLogger.i(TAG, "restore start uri=$uri")
                 withContext(Dispatchers.Main) { onProgress?.invoke(RestoreProgress.PREPARING) }
@@ -289,6 +293,8 @@ object RawSnapshotBackupManager {
                 withContext(Dispatchers.Main) { onProgress?.invoke(RestoreProgress.EXTRACTING) }
                 val manifest = extractZipToWorkDir(cacheZip, workDir, expectedPackageName = context.packageName)
 
+                restoringAccount = true
+                accountStore.beginSnapshotRestore()
                 val payloadDir = File(workDir, "payload")
                 val externalFilesPayloadDir = File(payloadDir, "external_files")
 
@@ -325,11 +331,15 @@ object RawSnapshotBackupManager {
                 replaceDirContents(File(payloadDir, "databases"), File(context.dataDir, "databases"))
 
                 withContext(Dispatchers.Main) { onProgress?.invoke(RestoreProgress.FINALIZING) }
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, "快照已恢复；DeepSeek 账号授权不会恢复，请重新登录。", android.widget.Toast.LENGTH_LONG).show()
+                }
                 AppLogger.i(TAG, "restore done: ${manifest.packageName}")
             } catch (e: Exception) {
                 AppLogger.e(TAG, "restore failed", e)
                 throw e
             } finally {
+                if (restoringAccount) accountStore.endSnapshotRestore()
                 try {
                     cacheZip.delete()
                 } catch (_: Exception) {
@@ -355,6 +365,10 @@ object RawSnapshotBackupManager {
                 while (true) {
                     val entry = zis.nextEntry ?: break
                     val name = entry.name
+                    if (AccountSnapshotPolicy.excludesEntry(name)) {
+                        zis.closeEntry()
+                        continue
+                    }
 
                     if (entry.isDirectory) {
                         zis.closeEntry()
@@ -376,7 +390,8 @@ object RawSnapshotBackupManager {
                     val target = File(workDir, name)
                     val workCanonical = workDir.canonicalFile
                     val targetCanonical = target.canonicalFile
-                    if (!targetCanonical.path.startsWith(workCanonical.path + File.separator)) {
+                    val payloadCanonical = payloadRoot.canonicalFile
+                    if (!targetCanonical.path.startsWith(payloadCanonical.path + File.separator)) {
                         zis.closeEntry()
                         throw IllegalArgumentException("Invalid zip entry path: $name")
                     }
@@ -498,6 +513,7 @@ object RawSnapshotBackupManager {
         entryPrefix: String,
         excludedTopLevelDirNames: Set<String>
     ): Boolean {
+        if (entryPrefix == ENTRY_SHARED_PREFS && AccountSnapshotPolicy.excludesPreference(canonical.name)) return true
         if (!canonical.path.startsWith(baseCanonical.path + File.separator)) return true
 
         if (canonical.name == "lock.mdb" && canonical.parentFile?.name?.startsWith("objectbox") == true) {

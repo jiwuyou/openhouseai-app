@@ -75,8 +75,8 @@ interface OpenHouseFeatureHost {
         }
     }
 
-    /** Opens Rescue and pre-fills the user-provided DeepSeek key from first-use guidance. */
-    fun launchAiModeWithDeepSeekApiKey(activity: Activity, apiKey: String) {
+    /** Opens Rescue's account authorization controls without carrying credentials. */
+    fun launchRescueAccountLogin(activity: Activity) {
         launchAiMode(activity, ProductRoute.REPAIR)
     }
 

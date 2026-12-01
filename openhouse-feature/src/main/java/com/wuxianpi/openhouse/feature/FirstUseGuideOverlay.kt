@@ -26,14 +26,16 @@ class FirstUseGuideOverlay(
     context: Context,
     private val callbacks: Callbacks,
 ) : FrameLayout(context) {
-    enum class Step { INTRO, LOGIN, BALANCE, RECHARGE, API_KEYS, PASTE_KEY, ENTER_RESCUE }
+    enum class Step { INTRO, LOGIN, BALANCE, RECHARGE, API_KEYS, PASTE_KEY, ENTER_RESCUE, BACKGROUND }
 
     interface Callbacks {
         fun openDeepSeekLogin()
         fun openDeepSeekApiKeys()
         fun openDeepSeekUsage()
         fun openDeepSeekRecharge()
-        fun openRescue(apiKey: String)
+        fun openRescue()
+        fun isBackgroundRunningAllowed(): Boolean
+        fun requestBackgroundRunning()
         fun onDismissGuide()
     }
 
@@ -133,22 +135,39 @@ class FirstUseGuideOverlay(
 
     fun step(): Step = step
 
+    fun refreshStatus() {
+        if (visibility == View.VISIBLE) render()
+    }
+
     private fun render() {
         status.text = when (step) {
-            Step.INTRO -> "维修助手需要一个可用的 DeepSeek API Key。下面会引导你登录、确认余额并创建密钥。"
+            Step.BACKGROUND -> if (callbacks.isBackgroundRunningAllowed()) {
+                "系统已允许 OpenHouse 忽略电池优化。Android 或手机厂商仍可能结束后台进程；这不能保证服务永不被回收。接下来配置 DeepSeek。"
+            } else {
+                "建议允许 OpenHouse 在后台运行，减少服务被暂停的情况。拒绝或跳过后仍可继续前台使用，但切到后台时服务可能暂停或被系统结束。"
+            }
+            Step.INTRO -> "进入维修助手后可直接通过 DeepSeek 账号授权。无需先创建 API Key；Key 仅作为独立备用配置。"
             Step.LOGIN -> "请先登录 DeepSeek。登录完成后返回这里继续。"
             Step.BALANCE -> "请确认账户中有可用余额。OpenHouse 不读取 DeepSeek 私有支付接口。"
             Step.RECHARGE -> "账户余额不足或无法确认，请先完成充值。"
             Step.API_KEYS -> "请创建一个 API Key，复制完整密钥后返回这里。"
-            Step.PASTE_KEY -> "请将刚才复制的 DeepSeek API Key 粘贴到下面。"
-            Step.ENTER_RESCUE -> "Key 已准备好。进入维修助手后，请点击“启动首次安装流程”开始安装。"
+            Step.PASTE_KEY -> "API Key 是独立备用方式。请在维修助手的模型设置中输入；首启引导不接收或传递密钥。"
+            Step.ENTER_RESCUE -> "进入维修助手后，点击顶部 DeepSeek 账号完成授权。"
         }
         actions.removeAllViews()
         editKey = null
         when (step) {
+            Step.BACKGROUND -> {
+                if (!callbacks.isBackgroundRunningAllowed()) {
+                    addAction("打开后台运行设置") { callbacks.requestBackgroundRunning(); render() }
+                    addAction("跳过并继续") { setStep(Step.INTRO) }
+                } else {
+                    addAction("继续配置 DeepSeek") { setStep(Step.INTRO) }
+                }
+            }
             Step.INTRO -> {
-                addAction("开始获取 DeepSeek Key") { setStep(Step.LOGIN); callbacks.openDeepSeekLogin() }
-                addAction("我已经有 Key，粘贴并进入维修助手") { setStep(Step.PASTE_KEY) }
+                addAction("进入维修助手登录 DeepSeek 账号") { setStep(Step.ENTER_RESCUE); callbacks.openRescue() }
+                addAction("API Key 备用配置说明") { setStep(Step.PASTE_KEY) }
             }
             Step.LOGIN -> {
                 addAction("打开 DeepSeek 登录页面") { callbacks.openDeepSeekLogin() }
@@ -168,23 +187,7 @@ class FirstUseGuideOverlay(
                 addAction("我已经复制，粘贴 Key") { setStep(Step.PASTE_KEY) }
             }
             Step.PASTE_KEY -> {
-                val input = EditText(context).apply {
-                    hint = "DeepSeek API Key"
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    maxLines = 1
-                }
-                editKey = input
-                actions.addView(input, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(52)))
-                addAction("从剪贴板粘贴") { pasteClipboard(input) }
-                addAction("进入维修助手") {
-                    val key = input.text?.toString()?.trim().orEmpty()
-                    if (key.isNotEmpty()) {
-                        setStep(Step.ENTER_RESCUE)
-                        callbacks.openRescue(key)
-                    } else {
-                        input.error = "请先粘贴或输入 API Key"
-                    }
-                }
+                addAction("进入维修助手，在模型设置中配置备用 Key") { callbacks.openRescue() }
             }
             Step.ENTER_RESCUE -> addAction("返回首次使用说明") { setStep(Step.INTRO) }
         }

@@ -15,7 +15,9 @@ import com.ai.assistance.operit.core.tools.agent.PhoneAgentJobRegistry
 import com.ai.assistance.operit.pi.PiChatEngine
 import com.ai.assistance.operit.pi.PiModelSettingsAdapter
 import com.ai.assistance.operit.pi.RescuePiChatEngine
+import com.ai.assistance.operit.pi.legacyRescueAccountSeed
 import com.ai.assistance.operit.pi.ModelTurnBackend
+import com.ai.assistance.operit.pi.ModelTurnRoute
 import com.ai.assistance.operit.pi.resolveModelTurnRoute
 import com.ai.assistance.operit.data.model.*
 import com.ai.assistance.operit.data.model.InputProcessingState as EnhancedInputProcessingState
@@ -33,6 +35,8 @@ import com.ai.assistance.operit.data.preferences.FunctionalConfigManager
 import com.ai.assistance.operit.data.preferences.ModelConfigManager
 import com.ai.assistance.operit.data.preferences.ModelConfigStorageScope
 import com.ai.assistance.operit.data.preferences.UserPreferencesManager
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountException
+import com.ai.assistance.operit.rescue.account.resolveRescueAccountOrConfigured
 import com.ai.assistance.operit.rescue.pi.RescueModelConfigStore
 import com.ai.assistance.operit.ui.features.chat.webview.workspace.WorkspaceBackupManager
 import kotlinx.coroutines.CompletableDeferred
@@ -132,6 +136,26 @@ class MessageProcessingDelegate(
         return ActiveTurnModelConfig(
             configId = configId,
             config = modelConfigManager.getModelConfigFlow(configId).first(),
+        )
+    }
+
+    private suspend fun resolveTurnRoute(
+        chatModelConfigIdOverride: String?,
+        useRescueAccount: Boolean,
+    ): ModelTurnRoute? {
+        check(!useRescueAccount || isRescueRuntime)
+        return resolveRescueAccountOrConfigured(
+            useAccount = useRescueAccount,
+            requireGrant = { rescuePiChatEngine.requireDeepSeekAccountGrant() },
+            loadConfigured = {
+                val activeConfig = loadActiveTurnModelConfig(chatModelConfigIdOverride)
+                resolveModelTurnRoute(
+                    isRescueRuntime = isRescueRuntime,
+                    initialConfig = activeConfig.config,
+                    ensureMigrated = { piModelSettings.ensureLegacyConfigsMigrated(context, modelConfigManager) },
+                    reloadConfig = { modelConfigManager.getModelConfigFlow(activeConfig.configId).first() },
+                )
+            },
         )
     }
 
@@ -611,6 +635,7 @@ class MessageProcessingDelegate(
             enableMemoryAutoUpdate: Boolean = true,
             maxTokens: Int,
             tokenUsageThreshold: Double,
+            useRescueAccount: Boolean,
             replyToMessage: ChatMessage? = null, // 新增回复消息参数
             isAutoContinuation: Boolean = false, // 标识是否为自动续写
             enableSummary: Boolean = true,
@@ -641,6 +666,10 @@ class MessageProcessingDelegate(
         }
 
         val originalMessageText = rawMessageText.trim()
+        if (useRescueAccount && (originalMessageText.isBlank() || attachments.isNotEmpty())) {
+            showErrorMessage(context.getString(R.string.rescue_deepseek_chat_text_only))
+            return
+        }
         var messageText = originalMessageText
 
         if (messageTextOverride == null) {
@@ -674,19 +703,9 @@ class MessageProcessingDelegate(
 
             // 获取当前模型配置以检查是否启用直接图片处理
             val loadModelConfigStartTime = messageTimingNow()
-            val (activeTurnModelConfig, modelRoute) = try {
-                val activeConfig = loadActiveTurnModelConfig(chatModelConfigIdOverride)
-                activeConfig to
-                    resolveModelTurnRoute(
-                        isRescueRuntime = isRescueRuntime,
-                        initialConfig = activeConfig.config,
-                        ensureMigrated = {
-                            piModelSettings.ensureLegacyConfigsMigrated(context, modelConfigManager)
-                        },
-                        reloadConfig = {
-                            modelConfigManager.getModelConfigFlow(activeConfig.configId).first()
-                        },
-                    )
+            val (modelRoute, accountModel) = try {
+                val route = resolveTurnRoute(chatModelConfigIdOverride, useRescueAccount)
+                route to (if (useRescueAccount) rescuePiChatEngine.prepareAccountModel() else null)
             } catch (error: Exception) {
                 val message = error.message ?: "模型配置加载失败，请重试"
                 chatRuntime.isLoading.value = false
@@ -697,18 +716,17 @@ class MessageProcessingDelegate(
                 withContext(Dispatchers.Main) { showErrorMessage(message) }
                 return@launch
             }
-            val configId = activeTurnModelConfig.configId
-            val currentModelConfig = modelRoute.config
-            val currentPiModelBinding = modelRoute.binding
-            chatRuntime.modelBackend = modelRoute.backend
-            val enableDirectImageProcessing = currentModelConfig.enableDirectImageProcessing
-            val enableDirectAudioProcessing = currentModelConfig.enableDirectAudioProcessing
-            val enableDirectVideoProcessing = currentModelConfig.enableDirectVideoProcessing
-            AppLogger.d(TAG, "直接图片处理状态: $enableDirectImageProcessing (配置ID: $configId)")
+            val currentModelConfig = modelRoute?.config
+            val currentPiModelBinding = modelRoute?.binding
+            val backend = modelRoute?.backend ?: ModelTurnBackend.RESCUE
+            chatRuntime.modelBackend = backend
+            val enableDirectImageProcessing = currentModelConfig?.enableDirectImageProcessing == true
+            val enableDirectAudioProcessing = currentModelConfig?.enableDirectAudioProcessing == true
+            val enableDirectVideoProcessing = currentModelConfig?.enableDirectVideoProcessing == true
             logMessageTiming(
                 stage = "delegate.loadModelConfig",
                 startTimeMs = loadModelConfigStartTime,
-                details = "chatId=$chatId, configId=$configId"
+                details = "chatId=$chatId, account=$useRescueAccount"
             )
 
             // 1. 使用 AIMessageManager 构建最终消息
@@ -828,9 +846,9 @@ class MessageProcessingDelegate(
                 // }
 
                 val acquireServiceStartTime = messageTimingNow()
-                val chatScopedService = EnhancedAIService.getChatInstance(context, activeChatId)
-                val service = chatScopedService ?: getEnhancedAiService()
-                val localService = if (modelRoute.backend == ModelTurnBackend.ANDROID_LOCAL) {
+                val chatScopedService = if (useRescueAccount) null else EnhancedAIService.getChatInstance(context, activeChatId)
+                val service = if (useRescueAccount) null else chatScopedService ?: getEnhancedAiService()
+                val localService = if (backend == ModelTurnBackend.ANDROID_LOCAL) {
                     service ?: throw IllegalStateException(
                         context.getString(R.string.message_ai_service_not_initialized)
                     )
@@ -940,14 +958,20 @@ class MessageProcessingDelegate(
                 // deliberately independent rescue configuration before the request
                 // reaches the Rust runtime.
                 val responseStream =
-                    when (modelRoute.backend) {
+                    when (backend) {
                     ModelTurnBackend.RESCUE -> {
+                        val sessionKey = rescuePiChatEngine.getActiveSessionKey(activeChatId)
+                        val legacyHistory = if (rescuePiChatEngine.needsLegacyAccountSeed(activeChatId, sessionKey)) {
+                            legacyRescueAccountSeed(getRuntimeChatHistory(activeChatId)
+                                .filterNot { userMessageAdded && it.timestamp == userMessage.timestamp })
+                        } else emptyList()
                         rescuePiChatEngine.send(
                             request =
                                 RescuePiChatEngine.TurnRequest(
                                     chatId = activeChatId,
-                                    sessionKey = rescuePiChatEngine.getActiveSessionKey(activeChatId),
+                                    sessionKey = sessionKey,
                                     message = requestMessageContent,
+                                    legacyAccountHistory = legacyHistory,
                                     images = attachments
                                         .filter { it.mimeType.startsWith("image/", ignoreCase = true) }
                                         .map { RescuePiChatEngine.ImageInput(it.filePath, it.mimeType) },
@@ -955,12 +979,16 @@ class MessageProcessingDelegate(
                                     workingDirectory = workspacePath,
                                     onState = { state ->
                                         setChatInputProcessingState(activeChatId, state)
+                                        if (useRescueAccount && state is EnhancedInputProcessingState.Error) {
+                                            withContext(Dispatchers.Main) { showErrorMessage(state.message) }
+                                        }
                                     },
                                     onToolInvocation = {
                                         incrementCurrentTurnToolInvocationCount(chatId)
                                     },
                                 ),
                             streamScope = coroutineScope,
+                            accountModel = if (useRescueAccount) requireNotNull(accountModel) else null,
                         )
                     }
                     ModelTurnBackend.ANDROID_LOCAL -> {
@@ -1034,7 +1062,7 @@ class MessageProcessingDelegate(
                     startTimeMs = prepareResponseStreamStartTime,
                     details =
                         "chatId=$activeChatId, requestLength=${requestMessageContent.length}, " +
-                            "engine=${modelRoute.backend}"
+                            "engine=$backend"
                 )
 
                 // AIMessageManager 已返回可重放的共享流，这里直接复用，避免在 viewModelScope 上再包一层。
@@ -1046,8 +1074,8 @@ class MessageProcessingDelegate(
                 // 获取当前使用的provider和model信息
                 val loadProviderModelStartTime = messageTimingNow()
                 val (provider, modelName) = runCatching {
-                    when (modelRoute.backend) {
-                        ModelTurnBackend.RESCUE -> rescuePiChatEngine.defaultModelDisplay()
+                    when (backend) {
+                        ModelTurnBackend.RESCUE -> rescuePiChatEngine.defaultModelDisplay(accountModel)
                         ModelTurnBackend.ANDROID_LOCAL -> requireNotNull(localService)
                             .getProviderAndModelForFunction(
                                 functionType = FunctionType.CHAT,
@@ -1344,7 +1372,7 @@ class MessageProcessingDelegate(
                 )
 
                 runCatching {
-                    when (modelRoute.backend) {
+                    when (backend) {
                         ModelTurnBackend.RESCUE -> rescuePiChatEngine.getUsage(activeChatId).also { usage ->
                             turnInputTokens = usage.inputTokens
                             turnOutputTokens = usage.outputTokens
@@ -1533,6 +1561,7 @@ class MessageProcessingDelegate(
         enableMemoryAutoUpdate: Boolean,
         maxTokens: Int,
         tokenUsageThreshold: Double,
+        useRescueAccount: Boolean,
         chatModelConfigIdOverride: String?,
         chatModelIndexOverride: Int?,
         preferenceProfileIdOverride: String?,
@@ -1557,19 +1586,9 @@ class MessageProcessingDelegate(
             chatId,
             EnhancedInputProcessingState.Processing(context.getString(R.string.message_processing)),
         )
-        val (activeTurnModelConfig, modelRoute) = try {
-            val activeConfig = loadActiveTurnModelConfig(chatModelConfigIdOverride)
-            activeConfig to
-                resolveModelTurnRoute(
-                    isRescueRuntime = isRescueRuntime,
-                    initialConfig = activeConfig.config,
-                    ensureMigrated = {
-                        piModelSettings.ensureLegacyConfigsMigrated(context, modelConfigManager)
-                    },
-                    reloadConfig = {
-                        modelConfigManager.getModelConfigFlow(activeConfig.configId).first()
-                    },
-                )
+        val (modelRoute, accountModel) = try {
+            val route = resolveTurnRoute(chatModelConfigIdOverride, useRescueAccount)
+            route to (if (useRescueAccount) rescuePiChatEngine.prepareAccountModel() else null)
         } catch (error: Exception) {
             val message = error.message ?: "模型配置加载失败，请重试"
             chatRuntime.sendJob = null
@@ -1580,30 +1599,30 @@ class MessageProcessingDelegate(
             setChatInputProcessingState(chatId, EnhancedInputProcessingState.Error(message))
             throw error
         }
-        val configId = activeTurnModelConfig.configId
-        val currentPiModelBinding = modelRoute.binding
-        chatRuntime.modelBackend = modelRoute.backend
+        val currentPiModelBinding = modelRoute?.binding
+        val backend = modelRoute?.backend ?: ModelTurnBackend.RESCUE
+        chatRuntime.modelBackend = backend
         var terminalState: EnhancedInputProcessingState? = null
         var exceptionToPropagate: Exception? = null
-        val sourceSessionKey = when (modelRoute.backend) {
+        val sourceSessionKey = when (backend) {
             ModelTurnBackend.RESCUE -> rescuePiChatEngine.getActiveSessionKey(chatId)
             ModelTurnBackend.PI_RUNTIME -> piChatEngine.getActiveSessionKey(chatId)
             ModelTurnBackend.ANDROID_LOCAL -> null
         }
         val originalUserTimestamp =
             requestHistory.lastOrNull { it.sender == "user" }?.timestamp
-        val variantSessionKey = when (modelRoute.backend) {
+        val variantSessionKey = when (backend) {
             ModelTurnBackend.RESCUE -> rescuePiChatEngine.createVariantSessionKey(chatId, targetMessageTimestamp)
             ModelTurnBackend.PI_RUNTIME -> piChatEngine.createVariantSessionKey(chatId, targetMessageTimestamp)
             ModelTurnBackend.ANDROID_LOCAL -> null
         }
         var variantSessionActivated = false
+        var accountError: String? = null
 
         try {
-            val service =
-                EnhancedAIService.getChatInstance(context, chatId)
-                    ?: getEnhancedAiService()
-            val localService = if (modelRoute.backend == ModelTurnBackend.ANDROID_LOCAL) {
+            val service = if (useRescueAccount) null else
+                EnhancedAIService.getChatInstance(context, chatId) ?: getEnhancedAiService()
+            val localService = if (backend == ModelTurnBackend.ANDROID_LOCAL) {
                 service ?: throw IllegalStateException(
                     context.getString(R.string.message_ai_service_not_initialized)
                 )
@@ -1623,8 +1642,8 @@ class MessageProcessingDelegate(
             }
 
             val (provider, modelName) = runCatching {
-                when (modelRoute.backend) {
-                    ModelTurnBackend.RESCUE -> rescuePiChatEngine.defaultModelDisplay()
+                when (backend) {
+                    ModelTurnBackend.RESCUE -> rescuePiChatEngine.defaultModelDisplay(accountModel)
                     ModelTurnBackend.ANDROID_LOCAL -> requireNotNull(localService)
                         .getProviderAndModelForFunction(
                             functionType = FunctionType.CHAT,
@@ -1653,13 +1672,13 @@ class MessageProcessingDelegate(
                 }
 
             val responseStream =
-                when (modelRoute.backend) {
+                when (backend) {
                 ModelTurnBackend.RESCUE -> {
                     rescuePiChatEngine.send(
                         request =
                             RescuePiChatEngine.TurnRequest(
                                 chatId = chatId,
-                                sessionKey = requireNotNull(variantSessionKey),
+                                sessionKey = requireNotNull(variantSessionKey ?: sourceSessionKey),
                                 message = effectiveRequestMessageContent,
                                 userMessageTimestamp = requireNotNull(originalUserTimestamp) {
                                     "Regeneration requires the persisted user message timestamp"
@@ -1667,12 +1686,16 @@ class MessageProcessingDelegate(
                                 workingDirectory = workspacePath,
                                 forkFromSessionKey = requireNotNull(sourceSessionKey),
                                 forkUserMessage = effectiveRequestMessageContent,
-                                onState = { state -> setChatInputProcessingState(chatId, state) },
+                                onState = { state ->
+                                     setChatInputProcessingState(chatId, state)
+                                     if (useRescueAccount && state is EnhancedInputProcessingState.Error) accountError = state.message
+                                 },
                                 onToolInvocation = {
                                     incrementCurrentTurnToolInvocationCount(chatId)
                                 },
                             ),
                         streamScope = coroutineScope,
+                        accountModel = if (useRescueAccount) requireNotNull(accountModel) else null,
                     )
                 }
                 ModelTurnBackend.ANDROID_LOCAL -> {
@@ -1780,11 +1803,12 @@ class MessageProcessingDelegate(
                 revisionJob?.cancelAndJoin()
             }
 
+            accountError?.let { throw RescueDeepSeekAccountException(it) }
             val finalContent = resolveFinalContent(aiMessage)
             var turnInputTokens = 0
             var turnOutputTokens = 0
             var turnCachedInputTokens = 0
-            when (modelRoute.backend) {
+            when (backend) {
                 ModelTurnBackend.RESCUE -> rescuePiChatEngine.getUsage(chatId).also { usage ->
                     turnInputTokens = usage.inputTokens
                     turnOutputTokens = usage.outputTokens
@@ -1830,11 +1854,8 @@ class MessageProcessingDelegate(
                     completedAt = completedAt,
                 )
             )
-            when (modelRoute.backend) {
-                ModelTurnBackend.RESCUE -> rescuePiChatEngine.replaceActiveSession(
-                    chatId,
-                    requireNotNull(variantSessionKey),
-                )
+            when (backend) {
+                ModelTurnBackend.RESCUE -> variantSessionKey?.let { rescuePiChatEngine.replaceActiveSession(chatId, it) }
                 ModelTurnBackend.PI_RUNTIME -> piChatEngine.replaceActiveSession(
                     chatId,
                     requireNotNull(variantSessionKey),
@@ -1859,7 +1880,7 @@ class MessageProcessingDelegate(
             exceptionToPropagate = e
         } finally {
             if (!variantSessionActivated) {
-                when (modelRoute.backend) {
+                when (backend) {
                     ModelTurnBackend.RESCUE -> rescuePiChatEngine.discardSession(
                         chatId,
                         requireNotNull(variantSessionKey),

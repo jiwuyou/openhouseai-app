@@ -17,10 +17,13 @@ import com.ai.assistance.operit.data.preferences.CharacterCardManager
 import com.ai.assistance.operit.data.preferences.FunctionalConfigManager
 import com.ai.assistance.operit.data.preferences.ModelConfigManager
 import com.ai.assistance.operit.data.preferences.ModelConfigStorageScope
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountAuth
+import com.ai.assistance.operit.rescue.account.resolveRescueAccountOrConfigured
 import com.ai.assistance.operit.rescue.pi.RescueModelConfigStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -63,6 +66,13 @@ class ApiConfigDelegate(
             if (isRescueRuntime) ModelConfigStorageScope.RESCUE else ModelConfigStorageScope.MAIN,
         )
     private val rescueModelConfigStore by lazy { RescueModelConfigStore(context) }
+    private val rescueAccount by lazy { RescueDeepSeekAccountAuth(context) }
+    internal fun isRescueAccountSelected(): Boolean = isRescueRuntime && rescueAccount.usesAccount()
+    val rescueAccountSelected: StateFlow<Boolean> by lazy {
+        if (isRescueRuntime) rescueAccount.observeAccountSelection()
+            .stateIn(coroutineScope, SharingStarted.Eagerly, isRescueAccountSelected())
+        else MutableStateFlow(false).asStateFlow()
+    }
     private val functionalConfigManager = FunctionalConfigManager(context)
     private val characterCardManager = CharacterCardManager.getInstance(context)
     private val activePromptManager = ActivePromptManager.getInstance(context)
@@ -399,15 +409,20 @@ class ApiConfigDelegate(
         )
     }
 
-    suspend fun resolveChatContextSettings(configIdOverride: String? = null): ChatContextSettings {
-        modelConfigManager.initializeIfNeeded()
+    /** Null denotes an authenticated, explicitly selected Rescue account turn. */
+    suspend fun resolveChatContextSettings(configIdOverride: String? = null): ChatContextSettings? {
         if (isRescueRuntime) {
-            val resolved = rescueModelConfigStore.loadResolved()
-            return buildChatContextSettings(
-                resolved.selection.configId,
-                resolved.selectedConfig,
+            return resolveRescueAccountOrConfigured(
+                useAccount = isRescueAccountSelected(),
+                requireGrant = { rescueAccount.requireStoredGrantForChat() },
+                loadConfigured = {
+                    modelConfigManager.initializeIfNeeded()
+                    val resolved = rescueModelConfigStore.loadResolved()
+                    buildChatContextSettings(resolved.selection.configId, resolved.selectedConfig)
+                },
             )
         }
+        modelConfigManager.initializeIfNeeded()
         val configId =
             configIdOverride?.trim()?.takeIf { it.isNotEmpty() } ?: effectiveChatConfigId.value
         val config = requireNotNull(modelConfigManager.getModelConfig(configId)) {

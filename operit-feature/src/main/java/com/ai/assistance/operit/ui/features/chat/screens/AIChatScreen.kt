@@ -329,6 +329,7 @@ val actualViewModel: ChatViewModel =
 
     // Collect state from ViewModel
     val apiKey by actualViewModel.apiKey.collectAsState()
+    val rescueAccountSelected by actualViewModel.rescueAccountSelected.collectAsState()
     val apiEndpoint by actualViewModel.apiEndpoint.collectAsState()
     val modelName by actualViewModel.modelName.collectAsState()
     val isApiConfigInitialized by actualViewModel.isApiConfigInitialized.collectAsState()
@@ -1357,6 +1358,7 @@ val actualViewModel: ChatViewModel =
                                 },
                                 rescueModelInitialized = isApiConfigInitialized,
                                 rescueModelReady = rescueModelReady,
+                                rescueAccountSelected = rescueAccountSelected,
                         )
                     }
 
@@ -1792,6 +1794,7 @@ private fun ChatInputBottomBar(
     onRescueFirstInstallStarted: () -> Unit,
     rescueModelInitialized: Boolean,
     rescueModelReady: Boolean,
+    rescueAccountSelected: Boolean,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -1835,8 +1838,11 @@ private fun ChatInputBottomBar(
     val waifuMergeBuffer = remember(currentChatId) { mutableStateListOf<String>() }
     val latestQueueBlocked = rememberUpdatedState(isQueueBlocked)
 
-    LaunchedEffect(rescueModelReady) {
-        if (rescueModelReady) {
+    // Selected accounts reach the grant preflight even without the original model configured.
+    val latestRescueAccount by rememberUpdatedState(inputMenuRuntime == "rescue" && rescueAccountSelected)
+    val latestRescueCanSubmit by rememberUpdatedState(rescueModelReady || rescueAccountSelected)
+    LaunchedEffect(rescueModelReady, rescueAccountSelected) {
+        if (rescueModelReady || rescueAccountSelected) {
             rescueSetupDismissed = false
             rescueSetupSaving = false
             rescueSetupError = null
@@ -1960,7 +1966,7 @@ private fun ChatInputBottomBar(
     val sendQueuedItemNow: (PendingQueueMessageItem, Boolean) -> Unit =
         { item, cancelCurrentConversation ->
             coroutineScope.launch {
-                if (inputMenuRuntime == "rescue" && !rescueModelReady) {
+                if (inputMenuRuntime == "rescue" && !latestRescueCanSubmit) {
                     restorePendingQueueItem(item)
                     rescueSetupDismissed = false
                     return@launch
@@ -2000,7 +2006,7 @@ private fun ChatInputBottomBar(
                 }
 
                 val chatId = latestCurrentChatId.value
-                if (chatId.isNullOrBlank()) {
+                if (chatId.isNullOrBlank() && !latestRescueAccount) {
                     Toast.makeText(
                         context,
                         context.getString(R.string.chat_please_create_new_chat),
@@ -2061,7 +2067,11 @@ private fun ChatInputBottomBar(
 
     fun dispatchSend(textOverride: String?, bypassRescueImageCheck: Boolean = false) {
         coroutineScope.launch {
-            if (currentChatId.isNullOrBlank()) {
+            if (latestRescueAccount && attachments.isNotEmpty()) {
+                Toast.makeText(context, R.string.rescue_deepseek_chat_text_only, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            if (currentChatId.isNullOrBlank() && !latestRescueAccount) {
                 Toast.makeText(
                     context,
                     context.getString(R.string.chat_please_create_new_chat),
@@ -2070,7 +2080,7 @@ private fun ChatInputBottomBar(
                 return@launch
             }
 
-            if (inputMenuRuntime == "rescue" && !rescueModelReady) {
+            if (inputMenuRuntime == "rescue" && !latestRescueCanSubmit) {
                 if (!rescueModelInitialized) {
                     Toast.makeText(context, "正在读取维修助手模型配置，请稍候", Toast.LENGTH_SHORT).show()
                 } else {
@@ -2136,7 +2146,7 @@ private fun ChatInputBottomBar(
                 )
             }
             val shouldUseWaifuMergeSend =
-                isWaifuModeEnabled &&
+                !latestRescueAccount && isWaifuModeEnabled &&
                     isWaifuMergeSendEnabled &&
                     attachments.isEmpty() &&
                     replyToMessage == null &&
@@ -2180,6 +2190,7 @@ private fun ChatInputBottomBar(
         if (inputMenuRuntime == "rescue" &&
             rescueModelInitialized &&
             !rescueModelReady &&
+            !rescueAccountSelected &&
             !rescueSetupDismissed
         ) {
             RescueModelSetupPrompt(
@@ -2219,7 +2230,7 @@ private fun ChatInputBottomBar(
             )
         }
 
-        if (showRescueFirstUsePrompt && rescueModelReady) {
+        if (showRescueFirstUsePrompt && rescueModelReady && !rescueAccountSelected) {
             RescueFirstUsePrompt(
                 onClick = {
                     onRescueFirstInstallStarted()

@@ -4,6 +4,7 @@ import android.content.Context
 import com.ai.assistance.operit.R
 import com.ai.assistance.operit.util.AppLogger
 import com.ai.assistance.operit.api.chat.EnhancedAIService
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountException
 import com.ai.assistance.operit.core.chat.AIMessageManager
 import com.ai.assistance.operit.core.chat.hooks.PromptTurn
 import com.ai.assistance.operit.core.chat.hooks.PromptTurnKind
@@ -124,7 +125,7 @@ class MessageCoordinationDelegate(
         val chatModelConfigIdOverride: String?,
         val chatModelIndexOverride: Int?,
         val preferenceProfileIdOverride: String?,
-        val chatContextSettings: ChatContextSettings,
+        val chatContextSettings: ChatContextSettings?,
     )
 
     private val pendingAutoContinuationByChatId =
@@ -241,6 +242,7 @@ class MessageCoordinationDelegate(
         chatModelIndexOverride: Int? = null,
         preferenceProfileIdOverride: String? = null
     ): Int? {
+        if (apiConfigDelegate.isRescueAccountSelected()) return null
         val targetChatId = chatId ?: chatHistoryDelegate.currentChatId.value ?: return null
         val service = resolveWindowEstimateService(targetChatId) ?: return null
         val effectiveRoleCardId = resolveWindowEstimateRoleCardId(targetChatId, roleCardId)
@@ -350,6 +352,9 @@ class MessageCoordinationDelegate(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: RescueDeepSeekAccountException) {
+                uiStateDelegate.showErrorMessage(e.message ?: context.getString(R.string.rescue_deepseek_chat_sign_in_required))
+                return null
             } catch (e: RescueModelConfigurationException) {
                 AppLogger.w(TAG, "维修助手模型尚未完成配置: ${e.issue}", e)
                 uiStateDelegate.showErrorMessage(
@@ -512,8 +517,9 @@ class MessageCoordinationDelegate(
                 currentRoleName = currentRoleName,
                 enableThinking = apiConfigDelegate.enableThinkingMode.value,
                 enableMemoryAutoUpdate = apiConfigDelegate.enableMemoryAutoUpdate.value,
-                maxTokens = (chatContextSettings.effectiveContextLength * 1024).toInt(),
-                tokenUsageThreshold = chatContextSettings.summaryTokenThreshold.toDouble(),
+                maxTokens = chatContextSettings?.let { (it.effectiveContextLength * 1024).toInt() } ?: 0,
+                tokenUsageThreshold = chatContextSettings?.summaryTokenThreshold?.toDouble() ?: Double.MAX_VALUE,
+                useRescueAccount = chatContextSettings == null,
                 chatModelConfigIdOverride = resolvedChatModelConfigIdOverride,
                 chatModelIndexOverride = resolvedChatModelIndexOverride,
                 preferenceProfileIdOverride = resolvedPreferenceProfileIdOverride,
@@ -621,6 +627,7 @@ class MessageCoordinationDelegate(
         }
         if (
             turnOptions.persistTurn &&
+            preparedChatRequestForSend.chatContextSettings != null &&
             enableGroupOrchestration &&
             shouldRunGroupOrchestration(
                 promptFunctionType = promptFunctionType,
@@ -695,11 +702,11 @@ class MessageCoordinationDelegate(
         }
 
         // 当前请求使用的Token使用率阈值，默认使用配置值
-        var tokenUsageThresholdForSend = chatContextSettings.summaryTokenThreshold.toDouble()
-        val maxTokensForSend = (chatContextSettings.effectiveContextLength * 1024).toInt()
+        var tokenUsageThresholdForSend = chatContextSettings?.summaryTokenThreshold?.toDouble() ?: Double.MAX_VALUE
+        val maxTokensForSend = chatContextSettings?.let { (it.effectiveContextLength * 1024).toInt() } ?: 0
 
         // 如果不是续写，检查是否需要总结
-        if (turnOptions.persistTurn && !isBackgroundSend && !isContinuation && !skipSummaryCheck) {
+        if (chatContextSettings != null && turnOptions.persistTurn && !isBackgroundSend && !isContinuation && !skipSummaryCheck) {
             val currentMessages = runBlocking { chatHistoryDelegate.getCurrentRuntimeChatHistorySnapshot() }
             val currentTokens = tokenStatsDelegate.currentWindowSizeFlow.value
 
@@ -761,7 +768,8 @@ class MessageCoordinationDelegate(
             tokenUsageThreshold = tokenUsageThresholdForSend,
             replyToMessage = if (isBackgroundSend) null else uiBridge.getReplyToMessage(),
             isAutoContinuation = isAutoContinuation,
-            enableSummary = !forceDisableSummary && !isBackgroundSend && chatContextSettings.enableSummary,
+            enableSummary = !forceDisableSummary && !isBackgroundSend && chatContextSettings?.enableSummary == true,
+            useRescueAccount = chatContextSettings == null,
             chatModelConfigIdOverride = resolvedChatModelConfigIdOverride,
             chatModelIndexOverride = resolvedChatModelIndexOverride,
             preferenceProfileIdOverride = resolvedPreferenceProfileIdOverride,
@@ -1415,7 +1423,7 @@ class MessageCoordinationDelegate(
         promptFunctionType: PromptFunctionType
     ) {
         val chatContextSettings =
-            resolveChatContextSettingsForRequest(currentChatModelConfigIdOverride)
+            resolveChatContextSettingsForRequest(currentChatModelConfigIdOverride) ?: return
         if (!chatContextSettings.enableSummary) return
 
         val currentMessages = chatHistoryDelegate.getRuntimeChatHistory(chatId)
@@ -1472,7 +1480,7 @@ class MessageCoordinationDelegate(
 
     private suspend fun resolveChatContextSettingsForRequest(
         chatModelConfigIdOverride: String?
-    ): ChatContextSettings {
+    ): ChatContextSettings? {
         return apiConfigDelegate.resolveChatContextSettings(chatModelConfigIdOverride)
     }
 

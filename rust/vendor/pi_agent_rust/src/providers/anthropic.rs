@@ -655,17 +655,29 @@ impl Provider for AnthropicProvider {
             ));
         }
 
-        // Create SSE stream for streaming responses.
-        let event_source = SseStream::new(response.bytes_stream());
+        Ok(self.decode_messages_stream(response.bytes_stream(), false))
+    }
+}
 
-        // Create stream state
+impl AnthropicProvider {
+    /// Decode the common Messages wire stream from a provider-specific HTTP transport.
+    /// Strict mode requires an explicit terminal event before any tool call can run.
+    pub fn decode_messages_stream<S>(
+        &self,
+        bytes: S,
+        require_terminal: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>
+    where
+        S: Stream<Item = std::result::Result<Vec<u8>, std::io::Error>> + Unpin + Send + 'static,
+    {
+        let event_source = SseStream::new(bytes);
         let model = self.model.clone();
         let api = self.api().to_string();
         let provider = self.name().to_string();
 
         let stream = stream::unfold(
             StreamState::new(event_source, model, api, provider),
-            |mut state| async move {
+            move |mut state| async move {
                 if state.done {
                     return None;
                 }
@@ -678,6 +690,24 @@ impl Provider for AnthropicProvider {
                             } else {
                                 match state.process_event(&msg.data) {
                                     Ok(Some(event)) => {
+                                        if require_terminal {
+                                            if let StreamEvent::Done { reason, message } = &event {
+                                                let mut seen = std::collections::HashSet::new();
+                                                let malformed = !state.tool_accums.is_empty() || message.content.iter().any(|block| {
+                                                    matches!(block, ContentBlock::ToolCall(call) if
+                                                        *reason != StopReason::ToolUse || call.id.is_empty() || call.name.is_empty() ||
+                                                        !call.arguments.is_object() || !seen.insert(&call.id))
+                                                });
+                                                if malformed {
+                                                    state.done = true;
+                                                    let error = Error::provider(
+                                                        &message.provider,
+                                                        "Invalid completed Messages tool call",
+                                                    );
+                                                    return Some((Err(error), state));
+                                                }
+                                            }
+                                        }
                                         if matches!(
                                             &event,
                                             StreamEvent::Done { .. } | StreamEvent::Error { .. }
@@ -728,6 +758,13 @@ impl Provider for AnthropicProvider {
                         // agent loop receives the partial message.
                         None => {
                             state.done = true;
+                            if require_terminal {
+                                let error = Error::provider(
+                                    &state.partial.provider,
+                                    "Messages stream ended before message_stop",
+                                );
+                                return Some((Err(error), state));
+                            }
                             let reason = state.partial.stop_reason;
                             let message = std::mem::take(&mut state.partial);
                             return Some((Ok(StreamEvent::Done { reason, message }), state));
@@ -737,7 +774,7 @@ impl Provider for AnthropicProvider {
             },
         );
 
-        Ok(Box::pin(stream))
+        Box::pin(stream)
     }
 }
 
@@ -749,6 +786,7 @@ struct ToolAccum {
     id: String,
     name: String,
     json: String,
+    initial_input: Option<serde_json::Value>,
 }
 
 struct StreamState<S>
@@ -873,7 +911,7 @@ where
                     }));
                 StreamEvent::ThinkingStart { content_index }
             }
-            AnthropicContentBlock::ToolUse { id, name } => {
+            AnthropicContentBlock::ToolUse { id, name, input } => {
                 let id = id.unwrap_or_default();
                 let name = name.unwrap_or_default();
                 self.tool_accums.insert(
@@ -882,6 +920,7 @@ where
                         id: id.clone(),
                         name: name.clone(),
                         json: String::new(),
+                        initial_input: input,
                     },
                 );
                 self.partial.content.push(ContentBlock::ToolCall(ToolCall {
@@ -992,15 +1031,15 @@ where
             }
             Some(ContentBlock::ToolCall(tc)) => {
                 if let Some(accum) = self.tool_accums.remove(&index) {
-                    let arguments: serde_json::Value = match serde_json::from_str(&accum.json) {
-                        Ok(args) => args,
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                raw = %accum.json,
-                                "Failed to parse tool arguments as JSON"
-                            );
-                            serde_json::Value::Null
+                    let arguments: serde_json::Value = if accum.json.is_empty() {
+                        accum.initial_input.unwrap_or_else(|| serde_json::json!({}))
+                    } else {
+                        match serde_json::from_str(&accum.json) {
+                            Ok(args) => args,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Failed to parse tool arguments as JSON");
+                                serde_json::Value::Null
+                            }
                         }
                     };
                     let tool_call = ToolCall {
@@ -1228,6 +1267,8 @@ enum AnthropicContentBlock {
         id: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        input: Option<serde_json::Value>,
     },
 }
 

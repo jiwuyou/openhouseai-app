@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="RescueDeepSeekPrimaryButton" parent="android:Widget.Material.Button">
+        <item name="android:background">@drawable/rescue_deepseek_primary_background</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingHorizontal">12dp</item>
+        <item name="android:paddingVertical">8dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">@android:color/white</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+    <style name="RescueDeepSeekSecondaryButton" parent="@style/RescueDeepSeekPrimaryButton">
+        <item name="android:background">@drawable/rescue_deepseek_secondary_background</item>
+        <item name="android:textColor">#173D70</item>
+    </style>
+    <string name="rescue_deepseek_account">DeepSeek 账号</string>
+    <string name="rescue_deepseek_entry">DeepSeek 账号</string>
+    <string name="rescue_dsh_account_unavailable">本机 DSH 引擎未就绪，暂不可用 DeepSeek 账号登录。维修功能仍可使用。</string>
+    <string name="rescue_dsh_account_description">通过应用内 DSH 引擎进行浏览器授权。此步骤仅设置 DSH 账号，不切换现有维修对话模型。</string>
+    <string name="rescue_dsh_account_signed_in">本机 DSH 已保存 DeepSeek 账号授权。现有维修对话模型未切换。</string>
+    <string name="rescue_deepseek_waiting">正在等待浏览器授权。授权后关闭浏览器标签页即可返回维修助手，也可以取消本次登录。</string>
+    <string name="rescue_deepseek_browser_unavailable">没有可用的应用内浏览器。请启用支持应用内标签页的浏览器，再试一次。</string>
+    <string name="rescue_deepseek_rate_limited">DeepSeek 暂时限制了授权请求，本次登录未完成。请稍后再试。</string>
+    <string name="rescue_rust_account_unavailable">本机 Rust 账号引擎不可用，未发起登录。</string>
+    <string name="rescue_rust_account_description">在应用内浏览器授权后，可用 DeepSeek 账号进行流式文字对话和维修工具调用。需要确认的工具仍会询问；账号模型暂不支持图片。</string>
+    <string name="rescue_rust_account_signed_in">已保存本机 DeepSeek 账号授权。可选择一个账号模型，或保留原模型配置。</string>
+    <string name="rescue_rust_account_selected">已登录 DeepSeek，已选择账号模型，不会自动使用 API Key。</string>
+    <string name="rescue_deepseek_cancel_login">取消登录</string>
+    <string name="rescue_deepseek_cancelled">已请求取消本次登录。</string>
+    <string name="rescue_deepseek_storage_error">无法读取或更新本机账号凭据。</string>
+    <string name="rescue_deepseek_saved">已保存本机账号授权。账号模式支持文字对话，不会改用 API Key。</string>
+    <string name="rescue_deepseek_description">在应用内浏览器授权后，维修助手可使用 DeepSeek 账号进行文字对话，并通过原有权限校验入口请求维修工具。此模式使用可能变化的 DeepSeek 平台内部协议；不支持图片。工具可能要求你确认或授予系统权限，打开权限页面不代表操作已成功。</string>
+    <string name="rescue_deepseek_use_saved">使用已保存账号</string>
+    <string name="rescue_deepseek_sign_in">浏览器登录</string>
+    <string name="rescue_deepseek_use_existing">使用原模型配置</string>
+    <string name="rescue_deepseek_sign_out">移除本机授权</string>
+    <string name="rescue_deepseek_signed_out">已移除本机授权。账号模式不会自动切换到原模型配置。</string>
+    <string name="rescue_deepseek_chat_sign_in_required">账号模型需要有效的 DeepSeek 授权。请从「DeepSeek 账号」登录后再发送。</string>
+    <string name="rescue_deepseek_chat_text_only">DeepSeek 账号模型不支持附件，请移除附件后再发送。</string>
+    <string name="rescue_deepseek_failed">DeepSeek 账号登录未完成，请重试。</string>
+    <string name="rescue_account_provider_title">DeepSeek 账号</string>
+    <string name="rescue_account_provider_capabilities">支持文字、流式回复、取消和现有维修工具；不支持图片，无需 API Key 或 API 地址。</string>
+    <string name="rescue_account_provider_connected">DeepSeek 账号已接入。请选择账号模型；当前模型不会自动切换。</string>
+    <string name="rescue_account_provider_changed">DeepSeek 账号或模型选择已变更，请确认模型后重新发送。</string>
+    <string name="rescue_account_model_choose">选择 DeepSeek 账号模型</string>
+    <string name="rescue_account_model_unavailable">已选账号模型不再可用，请在模型选择器里重选。</string>
+    <string name="rescue_account_model_current">%1$s（当前）</string>
+    <string name="rescue_account_catalog_loading">正在加载账号模型…</string>
+    <string name="rescue_account_catalog_failed">无法加载账号模型，请刷新后重试。</string>
+    <string name="rescue_account_catalog_empty">当前账号没有可用的文字模型。</string>
+    <string name="rescue_account_catalog_refresh">刷新账号模型</string>
+    <string name="rescue_account_configured_provider">API Key 等原模型配置</string>
+</resources>

@@ -286,6 +286,11 @@ fun ModelConfigScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (rescueContext) {
+                item {
+                    com.ai.assistance.operit.rescue.ui.RescueAccountProviderEntry()
+                }
+            }
 
             item {
                 Card(

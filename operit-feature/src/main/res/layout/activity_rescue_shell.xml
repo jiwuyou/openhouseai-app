@@ -45,6 +45,13 @@
                 android:textStyle="bold" />
 
             <Button
+                android:id="@+id/rescue_shell_deepseek_account"
+                style="@style/RescueDeepSeekPrimaryButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/rescue_deepseek_entry" />
+
+            <Button
                 android:id="@+id/rescue_shell_top_desktop"
                 android:layout_width="50dp"
                 android:layout_height="42dp"

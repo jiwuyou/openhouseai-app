@@ -9,6 +9,12 @@ import com.ai.assistance.operit.data.model.InputProcessingState
 import com.ai.assistance.operit.data.model.ModelConfigData
 import com.ai.assistance.operit.data.model.ToolResult
 import com.ai.assistance.operit.host.setup.WuxianPiSetupContract
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountAuth
+import com.ai.assistance.operit.rescue.account.RescueDeepSeekAccountException
+import com.ai.assistance.operit.rescue.account.RescueRustAccountTransport
+import com.ai.assistance.operit.rescue.account.RESCUE_DEEPSEEK_ACCOUNT_PROVIDER_ID
+import com.ai.assistance.operit.rescue.account.RescueAccountModelProvider
+import com.ai.assistance.operit.rescue.account.RescueAccountTurnModel
 import com.ai.assistance.operit.rescue.pi.RescueToolCatalog
 import com.ai.assistance.operit.rescue.pi.RescueToolDispatcher
 import com.ai.assistance.operit.rescue.pi.RescueModelConfigStore
@@ -29,11 +35,14 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -60,6 +69,7 @@ class RescuePiChatEngine private constructor(context: Context) {
         val forkUserMessage: String? = null,
         val onState: suspend (InputProcessingState) -> Unit,
         val onToolInvocation: suspend (String) -> Unit = {},
+        val legacyAccountHistory: List<LegacyRescueAccountMessage> = emptyList(),
     )
 
     data class ImageInput(
@@ -87,6 +97,7 @@ class RescuePiChatEngine private constructor(context: Context) {
         val onToolInvocation: suspend (String) -> Unit,
         val request: TurnRequest,
         val toolCatalog: RescueToolCatalog,
+        val dispatchedTools: MutableSet<String> = ConcurrentHashMap.newKeySet(),
     )
 
     private data class PendingCompaction(
@@ -143,6 +154,11 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
     private val appContext = context.applicationContext
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val modelConfigStore = RescueModelConfigStore(appContext)
+    private val accountAuth by lazy { RescueDeepSeekAccountAuth(appContext) }
+    private val accountTransport by lazy { RescueRustAccountTransport(appContext) }
+
+    internal suspend fun requireDeepSeekAccountGrant() = accountAuth.requireStoredGrantForChat()
+    internal suspend fun prepareAccountModel() = RescueAccountModelProvider.get(appContext).prepareTurn()
     private val androidToolDispatcher = RescueToolDispatcher(appContext)
     private val rescuePluginManager by lazy { RescuePluginManager.get(appContext) }
     private val pendingTurns = ConcurrentHashMap<String, PendingTurn>()
@@ -171,10 +187,14 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
         modelConfigStore.save(config)
     }
 
-    suspend fun defaultModelDisplay(): Pair<String, String> {
+    suspend fun defaultModelDisplay(accountModel: RescueAccountTurnModel?): Pair<String, String> {
+        if (accountModel != null) return RESCUE_DEEPSEEK_ACCOUNT_PROVIDER_ID to accountModel.modelId
         val config = modelConfigStore.load()
         return config.apiProviderTypeId to config.modelName.substringBefore(',').trim()
     }
+
+    internal fun needsLegacyAccountSeed(chatId: String, sessionKey: String): Boolean =
+        chatId == sessionKey && !stableSessionPath(sessionKey).exists()
 
     fun getActiveSessionKey(chatId: String): String {
         return activeSessionPreferences.getString(chatId, null) ?: chatId
@@ -291,7 +311,7 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
         }
     }
 
-    fun send(request: TurnRequest, streamScope: CoroutineScope): SharedStream<String> {
+    fun send(request: TurnRequest, streamScope: CoroutineScope, accountModel: RescueAccountTurnModel?): SharedStream<String> {
         val requestId = UUID.randomUUID().toString()
         val eventChannel = Channel<JSONObject>(TURN_EVENT_CAPACITY)
         val toolCatalog = RescueToolCatalog.default(
@@ -310,13 +330,21 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
             )
 
         val output = stream<String> {
-            pendingTurns[requestId] = pending
-            activeRequestByChatId[request.chatId] = requestId
+            val registered = synchronized(sessionLifecycleLock) {
+                if (activeRequestByChatId.putIfAbsent(request.chatId, requestId) != null) false
+                else { pendingTurns[requestId] = pending; true }
+            }
+            if (!registered) {
+                request.onState(InputProcessingState.Error("上一轮尚未结束，请稍后再发。"))
+                return@stream
+            }
             usageByChatId[request.chatId] = Usage()
 
+            var accountGrant: String? = null
             try {
+                require(accountModel == null || request.images.isEmpty()) { "DeepSeek 账号模型不支持图片。" }
                 request.onState(InputProcessingState.Connecting("Connecting to Pi Agent"))
-                openSession(request, toolCatalog)
+                openSession(pending, accountModel)
                 rescuePluginManager.markSessionExecuting(request.chatId)
                 val turnContext =
                     try {
@@ -329,21 +357,19 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
                     }
                 val promptText = composeTurnMessage(request.message, turnContext)
                 val encodedImages = encodeImages(request.images)
-                val accepted = if (encodedImages.isEmpty()) {
-                    JSONObject(RescueNativeBridge.nativePrompt(request.sessionKey, promptText, requestId))
-                } else {
-                    val imagesJson = JSONArray(encodedImages.map { image ->
-                        JSONObject().put("data", image.data).put("mimeType", image.mimeType)
-                    }).toString()
-                    JSONObject(
-                        RescueNativeBridge.nativePromptWithContent(
-                            request.sessionKey,
-                            promptText,
-                            imagesJson,
-                            requestId,
-                        ),
-                    )
-                }
+                val grant = accountModel?.let { accountAuth.grantForPiTurn(it) }
+                accountGrant = grant
+                val imagesJson = if (encodedImages.isEmpty()) null else JSONArray(encodedImages.map { image ->
+                    JSONObject().put("data", image.data).put("mimeType", image.mimeType)
+                }).toString()
+                currentCoroutineContext().ensureActive()
+                val accepted = JSONObject(withPendingTurn(pending) {
+                    when {
+                        grant != null -> RescueNativeBridge.nativePromptAccount(request.sessionKey, promptText, requestId, grant)
+                        imagesJson == null -> RescueNativeBridge.nativePrompt(request.sessionKey, promptText, requestId)
+                        else -> RescueNativeBridge.nativePromptWithContent(request.sessionKey, promptText, imagesJson, requestId)
+                    }
+                })
                 check(accepted.optBoolean("ok", false)) {
                     accepted.optString("error", "Pi Agent rejected the prompt")
                 }
@@ -413,25 +439,31 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
                                     cachedInputTokens = event.optInt("cachedInputTokens", 0),
                                 )
                         }
-                        "agent_end", "prompt_completed" -> {
+                        "prompt_completed" -> {
                             closeThinkingMarkup()
                             rescuePluginManager.markSessionWritingMemory(request.chatId)
                             rescuePluginManager.markSessionComplete(request.chatId)
                             RescueActionConversationStore.markCompletedForChat(appContext, request.chatId)
                             completed = true
                         }
+                        "prompt_cancelled" -> throw CancellationException("Pi turn cancelled")
                         "error", "prompt_failed" -> {
                             closeThinkingMarkup()
-                            throw IllegalStateException(event.optString("message", "Pi Agent failed"))
+                            val message = event.optString("message", "Pi Agent failed")
+                            val rejectedGrant = accountGrant
+                            if (rejectedGrant != null && message.contains("rescue_account_session_expired:")) {
+                                accountAuth.clearRejectedPiGrant(rejectedGrant)
+                                throw RescueDeepSeekAccountException("DeepSeek 账号会话已失效，请重新登录。")
+                            }
+                            throw IllegalStateException(message)
                         }
                     }
                 }
             } catch (error: CancellationException) {
-                RescueNativeBridge.nativeCancel(request.sessionKey)
+                cancelPendingTurn(pending)
                 throw error
             } catch (error: Exception) {
-                RescueNativeBridge.nativeCancel(request.sessionKey)
-                cancelAndroidToolWork(request.chatId)
+                cancelPendingTurn(pending)
                 RescueActionConversationStore.markFailedForChat(appContext, request.chatId)
                 AppLogger.e(TAG, "Pi Agent turn failed", error)
 
@@ -475,18 +507,26 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
         return output.share(scope = streamScope, replay = STREAM_REPLAY_CHUNKS)
     }
 
-    fun cancel(chatId: String): Boolean {
+    private fun <T> withPendingTurn(pending: PendingTurn, action: () -> T): T = synchronized(sessionLifecycleLock) {
+        if (pendingTurns[pending.requestId] !== pending) throw CancellationException("Pi turn cancelled")
+        action()
+    }
+
+    private fun cancelPendingTurn(pending: PendingTurn) = synchronized(sessionLifecycleLock) {
+        if (pendingTurns[pending.requestId] === pending) {
+            RescueNativeBridge.nativeCancel(pending.sessionKey)
+            cancelAndroidToolWork(pending.chatId)
+        }
+    }
+
+    fun cancel(chatId: String): Boolean = synchronized(sessionLifecycleLock) {
         cancelCompactions(chatId)
         val requestId = activeRequestByChatId[chatId]
         val pending = requestId?.let { pendingTurns.remove(it) }
-        if (pending != null) {
-            pending.events.close(CancellationException("User cancelled"))
-            cancelAndroidToolWork(chatId)
-            activeRequestByChatId.remove(chatId, pending.requestId)
-            return RescueNativeBridge.nativeCancel(pending.sessionKey)
-        }
+        pending?.events?.close(CancellationException("User cancelled"))
         cancelAndroidToolWork(chatId)
-        return RescueNativeBridge.nativeCancel(getActiveSessionKey(chatId))
+        if (requestId != null) activeRequestByChatId.remove(chatId, requestId)
+        RescueNativeBridge.nativeCancel(pending?.sessionKey ?: getActiveSessionKey(chatId))
     }
 
     fun cancelCompaction(chatId: String): Boolean {
@@ -508,20 +548,24 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
         return RescueNativeBridge.nativeCloseSession(sessionKey)
     }
 
-    private suspend fun openSession(request: TurnRequest, toolCatalog: RescueToolCatalog) {
+    private suspend fun openSession(pending: PendingTurn, accountModel: RescueAccountTurnModel?) {
+        val request = pending.request
+        val toolCatalog = pending.toolCatalog
         require(request.forkFromSessionKey == null) {
             "Rescue Pi does not support forking an existing session yet"
         }
-        val config = modelConfigStore.load()
-        val api = providerApi(config)
-        val imageCapability = RescueImageCapabilityStore(appContext).resolve(
-            configId = modelConfigStore.getActiveConfigId(),
-            providerId = config.apiProviderTypeId,
-            modelId = config.modelName.substringBefore(',').trim(),
-        )
-        val contextWindow = (config.contextLength * 1024).toInt().coerceAtLeast(4096)
-        val compactionEnabled = config.enableSummary && contextWindow >= 4096
-        val normalizedThreshold = config.summaryTokenThreshold.toDouble().coerceIn(0.1, 0.95)
+        val config = if (accountModel == null) modelConfigStore.load() else null
+        val api = config?.let(::providerApi) ?: "anthropic-messages"
+        val model = accountModel?.modelId ?: requireNotNull(config).modelName.substringBefore(',').trim()
+        val imageCapability = config?.let {
+            RescueImageCapabilityStore(appContext).resolve(
+                configId = modelConfigStore.getActiveConfigId(), providerId = it.apiProviderTypeId, modelId = model,
+            )
+        } ?: RescueImageCapability.UNSUPPORTED
+        // Use a conservative local budget when the account directory has no advertised window.
+        val contextWindow = config?.let { (it.contextLength * 1024).toInt().coerceAtLeast(4096) } ?: 128_000
+        val compactionEnabled = (config?.enableSummary ?: true) && contextWindow >= 4096
+        val normalizedThreshold = config?.summaryTokenThreshold?.toDouble()?.coerceIn(0.1, 0.95) ?: 0.8
         val compactionReserveTokens =
             (contextWindow * (1.0 - normalizedThreshold)).toInt().coerceAtLeast(1024)
         val compactionKeepRecentTokens =
@@ -536,37 +580,45 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
                     AppLogger.w(TAG, "Unable to load Rescue plugin session context", failure)
                     ""
                 }
+        val sessionPath = stableSessionPath(request.sessionKey)
         val configJson =
             JSONObject()
                 .put("chatId", request.sessionKey)
-                .put("sessionPath", stableSessionPath(request.sessionKey).absolutePath)
+                .put("sessionPath", sessionPath.absolutePath)
                 .put("sessionDir", sessionDirectory.absolutePath)
                 .put("workingDirectory", request.workingDirectory ?: appContext.filesDir.absolutePath)
-                .put("provider", config.apiProviderTypeId)
+                .put("provider", config?.apiProviderTypeId ?: RESCUE_DEEPSEEK_ACCOUNT_PROVIDER_ID)
                 .put("api", api)
-                .put("model", config.modelName.substringBefore(',').trim())
+                .put("model", model)
                 // Unknown capabilities remain enabled so the provider can be tried once; the UI
                 // asks for confirmation in that case. A known text-only model is blocked before
                 // a request is created.
                 .put("imageInputSupported", imageCapability != RescueImageCapability.UNSUPPORTED)
-                .put("baseUrl", config.apiEndpoint)
-                .put("apiKey", resolveApiKey(config))
-                .put("headers", parseJsonObject(config.customHeaders, "customHeaders"))
+                .put("baseUrl", config?.apiEndpoint.orEmpty())
+                .put("apiKey", config?.let { resolveApiKey(it) }.orEmpty())
+                .put("headers", config?.let { parseJsonObject(it.customHeaders, "customHeaders") } ?: JSONObject())
                 .put("systemPrompt", composeSystemPrompt(pluginContext))
-                .put("maxTokens", if (config.maxTokensEnabled) config.maxTokens else JSONObject.NULL)
+                .put("maxTokens", if (config == null) 4096 else if (config.maxTokensEnabled) config.maxTokens else JSONObject.NULL)
                 .put(
                     "temperature",
-                    if (config.temperatureEnabled) config.temperature else JSONObject.NULL,
+                    if (config?.temperatureEnabled == true) config.temperature else JSONObject.NULL,
                 )
                 .put("contextWindow", contextWindow)
                 .put("enableCompaction", compactionEnabled)
                 .put("compactionReserveTokens", compactionReserveTokens)
                 .put("compactionKeepRecentTokens", compactionKeepRecentTokens)
-                .put("thinkingLevel", "medium")
+                .put("thinkingLevel", if (accountModel != null) "off" else "medium")
                 .put("tools", toolCatalog.toJsonArray())
-                .put("history", JSONArray())
+                .put("history", JSONArray(request.legacyAccountHistory.map {
+                    JSONObject().put("role", it.role).put("content", it.content).put("timestamp", it.timestamp)
+                }))
+        if (accountModel != null) {
+            val identity = accountTransport.clientIdentity(JSONObject())
+            configJson.put("accountVersion", identity.getString("version"))
+                .put("accountLocale", identity.getString("locale"))
+        }
 
-        val result = JSONObject(RescueNativeBridge.nativeOpenSession(configJson.toString()))
+        val result = JSONObject(withPendingTurn(pending) { RescueNativeBridge.nativeOpenSession(configJson.toString()) })
         check(result.optBoolean("ok", false)) {
             result.optString("error", "Unable to open Pi Agent session")
         }
@@ -606,6 +658,10 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
                 val events = JSONArray(RescueNativeBridge.nativePollEvents(POLL_BATCH_SIZE))
                 for (index in 0 until events.length()) {
                     val event = events.getJSONObject(index)
+                    if (event.optString("type") == "account_wire_diagnostic") {
+                        accountWireDiagnosticLine(event)?.let { android.util.Log.w("RescueAccountWire", it) }
+                        continue // Local diagnostics are not persisted or replayed through the remote/UI event stream.
+                    }
                     if (event.getString("type") == "event_queue_overflow") {
                         val error =
                             IllegalStateException(
@@ -667,12 +723,14 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
         val args = event.getJSONObject("args")
 
         val jobKey = "${pending.chatId}:$toolCallId"
-        androidToolJobs[jobKey]?.cancel()
-        androidToolJobs[jobKey] =
-            engineScope.launch {
+        if (pendingTurns[pending.requestId] !== pending || !pending.dispatchedTools.add(toolCallId)) return
+        val job = engineScope.launch(start = CoroutineStart.LAZY) {
                 try {
+                    if (pendingTurns[pending.requestId] !== pending) return@launch
                     pending.onToolInvocation(toolName)
                     pending.onState(InputProcessingState.ExecutingTool(toolName))
+                    ensureActive()
+                    if (pendingTurns[pending.requestId] !== pending) return@launch
                     val completion =
                         androidToolDispatcher.execute(
                             catalog = pending.toolCatalog,
@@ -731,6 +789,12 @@ Rescue plugins provide updateable documents and ordered workflows, not new Andro
                     androidToolJobs.remove(jobKey)
                 }
             }
+        androidToolJobs[jobKey] = job
+        if (pendingTurns[pending.requestId] === pending) job.start()
+        else {
+            androidToolJobs.remove(jobKey, job)
+            job.cancel()
+        }
     }
 
     private fun cancelAndroidToolWork(chatId: String) {

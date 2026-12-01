@@ -1,3 +1,7 @@
+mod account_jni;
+mod account_provider;
+mod account_upstream;
+
 use asupersync::runtime::reactor::create_reactor;
 use asupersync::runtime::{RuntimeBuilder, RuntimeHandle};
 use async_trait::async_trait;
@@ -38,7 +42,21 @@ type PendingSender = oneshot::Sender<AndroidToolCompletion>;
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<SessionController>>>> = OnceLock::new();
 static PENDING_TOOLS: OnceLock<Mutex<HashMap<String, PendingAndroidTool>>> = OnceLock::new();
-static ACTIVE_REQUESTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+struct ActiveRequest {
+    id: String,
+    dispatched: std::collections::HashSet<String>,
+}
+
+impl ActiveRequest {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            dispatched: Default::default(),
+        }
+    }
+}
+
+static ACTIVE_REQUESTS: OnceLock<Mutex<HashMap<String, ActiveRequest>>> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<EventQueue>> = OnceLock::new();
 
 fn sessions() -> &'static Mutex<HashMap<String, Arc<SessionController>>> {
@@ -49,7 +67,7 @@ fn pending_tools() -> &'static Mutex<HashMap<String, PendingAndroidTool>> {
     PENDING_TOOLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_requests() -> &'static Mutex<HashMap<String, String>> {
+fn active_requests() -> &'static Mutex<HashMap<String, ActiveRequest>> {
     ACTIVE_REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -111,6 +129,10 @@ struct SessionConfig {
     api: String,
     model: String,
     base_url: String,
+    #[serde(default)]
+    account_version: Option<String>,
+    #[serde(default)]
+    account_locale: String,
     #[serde(default)]
     api_key: String,
     #[serde(default)]
@@ -233,33 +255,34 @@ impl Tool for AndroidToolProxy {
                 "provider toolCallId is required",
             ));
         }
-        let turn_request_id = active_requests()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&self.chat_id)
-            .cloned()
-            .ok_or_else(|| pi::sdk::Error::tool(&self.spec.name, "missing active request"))?;
-        let pending_key =
-            bridge_android_tool_request_id(&self.chat_id, &turn_request_id, tool_call_id);
         let (sender, receiver) = oneshot::channel();
-        {
-            let mut pending = pending_tools()
+        let (turn_request_id, pending_key) = {
+            // Keep the active-turn lock through registration so cancellation cannot miss a queued call.
+            let mut active = active_requests()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.contains_key(&pending_key) {
+            let turn = active
+                .get_mut(&self.chat_id)
+                .ok_or_else(|| pi::sdk::Error::tool(&self.spec.name, "missing active request"))?;
+            if !turn.dispatched.insert(tool_call_id.to_owned()) {
                 return Err(pi::sdk::Error::tool(
                     &self.spec.name,
                     "duplicate provider toolCallId in active turn",
                 ));
             }
-            pending.insert(
-                pending_key.clone(),
-                PendingAndroidTool {
-                    chat_id: self.chat_id.clone(),
-                    sender,
-                },
-            );
-        }
+            let pending_key = bridge_android_tool_request_id(&self.chat_id, &turn.id, tool_call_id);
+            pending_tools()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    pending_key.clone(),
+                    PendingAndroidTool {
+                        chat_id: self.chat_id.clone(),
+                        sender,
+                    },
+                );
+            (turn.id.clone(), pending_key)
+        };
         let host_request_id = pending_key.clone();
         push_event(json!({
             "type": "host_tool_request",
@@ -292,6 +315,7 @@ enum SessionCommand {
         prompt: String,
         images: Vec<ImageContent>,
         request_id: String,
+        account_grant: Option<String>,
     },
     Compact {
         instructions: String,
@@ -306,6 +330,7 @@ struct SessionController {
     abort: Mutex<Option<pi::sdk::AbortHandle>>,
     busy: AtomicBool,
     cancelled: AtomicBool,
+    account_grant: Option<account_provider::GrantSlot>,
     api_key: String,
 }
 
@@ -339,7 +364,15 @@ fn validate_config(config: &SessionConfig) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if config.base_url.trim().is_empty() {
+    if config.provider == account_provider::ID {
+        if config.account_version.is_none()
+            || !config.api_key.is_empty()
+            || !config.headers.is_empty()
+            || config.image_input_supported
+        {
+            return Err("invalid account provider config".into());
+        }
+    } else if config.base_url.trim().is_empty() {
         return Err("baseUrl is required".to_string());
     }
     if config.working_directory.trim().is_empty() {
@@ -384,6 +417,7 @@ fn start_session(config: SessionConfig) -> Result<(Arc<SessionController>, Opene
         abort: Mutex::new(None),
         busy: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
+        account_grant: (config.provider == account_provider::ID).then(Default::default),
         api_key: config.api_key.clone(),
     });
     let thread_controller = Arc::clone(&controller);
@@ -416,14 +450,17 @@ fn run_session_thread(
             return;
         }
     };
-    let (mut handle, opened) =
-        match runtime.block_on(build_agent_session(&config, runtime.handle())) {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = ready_tx.send(Err(redact_secret(&error, &config.api_key)));
-                return;
-            }
-        };
+    let (mut handle, opened) = match runtime.block_on(build_agent_session(
+        &config,
+        runtime.handle(),
+        controller.account_grant.clone(),
+    )) {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = ready_tx.send(Err(redact_secret(&error, &config.api_key)));
+            return;
+        }
+    };
     if ready_tx.send(Ok(opened)).is_err() {
         return;
     }
@@ -434,17 +471,28 @@ fn run_session_thread(
                 prompt,
                 images,
                 request_id,
+                account_grant,
             } => {
-                controller.cancelled.store(false, Ordering::Release);
+                if let Some(slot) = &controller.account_grant {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = account_grant;
+                }
                 active_requests()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(controller.chat_id.clone(), request_id.clone());
+                    .insert(
+                        controller.chat_id.clone(),
+                        ActiveRequest::new(request_id.clone()),
+                    );
                 let (abort_handle, abort_signal) = AgentSessionHandle::new_abort_handle();
                 *controller
                     .abort
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(abort_handle);
+                if controller.cancelled.load(Ordering::Acquire) {
+                    cancel_session(&controller);
+                }
                 let chat_id = controller.chat_id.clone();
                 let event_request_id = request_id.clone();
                 let api_key = controller.api_key.clone();
@@ -486,9 +534,15 @@ fn run_session_thread(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&controller.chat_id);
+                if let Some(slot) = &controller.account_grant {
+                    slot.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                }
+                let cancelled = controller.cancelled.load(Ordering::Acquire);
                 controller.busy.store(false, Ordering::Release);
 
-                if controller.cancelled.load(Ordering::Acquire) {
+                if cancelled {
                     push_event(json!({
                         "type": "prompt_cancelled",
                         "chatId": controller.chat_id,
@@ -535,7 +589,10 @@ fn run_session_thread(
                 active_requests()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(controller.chat_id.clone(), request_id.clone());
+                    .insert(
+                        controller.chat_id.clone(),
+                        ActiveRequest::new(request_id.clone()),
+                    );
                 let (abort_handle, abort_signal) = AgentSessionHandle::new_abort_handle();
                 *controller
                     .abort
@@ -596,6 +653,40 @@ fn run_session_thread(
 async fn build_agent_session(
     config: &SessionConfig,
     runtime_handle: RuntimeHandle,
+    account_grant: Option<account_provider::GrantSlot>,
+) -> Result<(AgentSessionHandle, OpenedSession), String> {
+    let account = account_grant
+        .map(|slot| {
+            account_provider::AccountProvider::new(
+                &config.model,
+                config
+                    .account_version
+                    .as_deref()
+                    .ok_or("missing account client version")?,
+                &config.account_locale,
+                slot,
+            )
+            .map(|provider| {
+                Arc::new(provider.with_diagnostic(|diagnostic| {
+                    push_event(json!({
+                        "type": "account_wire_diagnostic",
+                        "leg": diagnostic.leg,
+                        "phase": diagnostic.phase,
+                        "category": diagnostic.category,
+                        "httpStatus": diagnostic.http_status,
+                    }));
+                })) as Arc<dyn Provider>
+            })
+            .map_err(|error| error.to_string())
+        })
+        .transpose()?;
+    build_agent_session_with_provider(config, runtime_handle, account).await
+}
+
+async fn build_agent_session_with_provider(
+    config: &SessionConfig,
+    runtime_handle: RuntimeHandle,
+    provider: Option<Arc<dyn Provider>>,
 ) -> Result<(AgentSessionHandle, OpenedSession), String> {
     std::fs::create_dir_all(&config.working_directory).map_err(|error| error.to_string())?;
     let working_directory = PathBuf::from(&config.working_directory);
@@ -636,8 +727,11 @@ async fn build_agent_session(
         compat: None,
         oauth_config: None,
     };
-    let provider: Arc<dyn Provider> = pi::providers::create_provider(&entry, None)
-        .map_err(|error| format!("provider creation failed: {error}"))?;
+    let provider = match provider {
+        Some(provider) => provider,
+        None => pi::providers::create_provider(&entry, None)
+            .map_err(|error| format!("provider creation failed: {error}"))?,
+    };
     let stream_options = StreamOptions {
         temperature: config.temperature,
         max_tokens: Some(max_tokens),
@@ -676,8 +770,9 @@ async fn build_agent_session(
         .session_path
         .as_deref()
         .filter(|path| !path.is_empty());
+    let existing_session = session_path.is_some_and(|path| Path::new(path).exists());
     let mut session = match session_path {
-        Some(path) if Path::new(path).exists() => pi::sdk::Session::open(path)
+        Some(path) if existing_session => pi::sdk::Session::open(path)
             .await
             .map_err(|error| error.to_string())?,
         Some(path) => {
@@ -711,7 +806,7 @@ async fn build_agent_session(
         && previous_model.as_ref() != Some(&(config.provider.clone(), config.model.clone()))
     {
         session.append_model_change(config.provider.clone(), config.model.clone());
-    } else if session.entries.is_empty() {
+    } else if !existing_session && session.entries.is_empty() {
         for message in decode_history(&config.history, config)? {
             session.append_model_message(message);
         }
@@ -1004,6 +1099,10 @@ fn parse_android_tool_completion(raw: &str) -> Result<AndroidToolCompletion, Str
 
 fn cancel_session(controller: &SessionController) -> bool {
     controller.cancelled.store(true, Ordering::Release);
+    active_requests()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&controller.chat_id);
     let aborted = controller
         .abort
         .lock()
@@ -1106,30 +1205,26 @@ pub extern "system" fn Java_com_ai_assistance_operit_pi_RescueNativeBridge_nativ
             );
         }
     };
-    let existing = sessions()
+    // Serialize replacements and retire the old controller through the same busy flag used to enqueue.
+    let mut registry = sessions()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&config.chat_id)
-        .cloned();
-    if let Some(existing) = existing {
-        if existing.busy.load(Ordering::Acquire) {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = registry.get(&config.chat_id) {
+        if existing
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return json_response(&mut env, json!({"ok": false, "error": "session is busy"}));
         }
-        sessions()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&config.chat_id);
-        cancel_session(&existing);
         let _ = existing.command_tx.send(SessionCommand::Close);
+        registry.remove(&config.chat_id);
     }
     let api_key = config.api_key.clone();
     match start_session(config) {
         Ok((controller, opened)) => {
             let chat_id = controller.chat_id.clone();
-            sessions()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(chat_id.clone(), controller);
+            registry.insert(chat_id.clone(), controller);
             json_response(
                 &mut env,
                 json!({
@@ -1187,6 +1282,49 @@ pub extern "system" fn Java_com_ai_assistance_operit_pi_RescueNativeBridge_nativ
         prompt,
         Vec::new(),
         request_id,
+        None,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ai_assistance_operit_pi_RescueNativeBridge_nativePromptAccount(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    chat_id: JString<'_>,
+    prompt: JString<'_>,
+    request_id: JString<'_>,
+    grant: JString<'_>,
+) -> jstring {
+    let (Ok(chat_id), Ok(prompt), Ok(request_id), Ok(grant)) = (
+        rust_string(&mut env, &chat_id),
+        rust_string(&mut env, &prompt),
+        rust_string(&mut env, &request_id),
+        rust_string(&mut env, &grant),
+    ) else {
+        return json_response(
+            &mut env,
+            json!({"ok": false, "error": "invalid account prompt"}),
+        );
+    };
+    let controller = sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&chat_id)
+        .cloned();
+    let Some(controller) = controller else {
+        return json_response(
+            &mut env,
+            json!({"ok": false, "error": "chatId is not open"}),
+        );
+    };
+    enqueue_prompt(
+        &mut env,
+        controller,
+        chat_id,
+        prompt,
+        Vec::new(),
+        request_id,
+        Some(grant),
     )
 }
 
@@ -1240,7 +1378,9 @@ pub extern "system" fn Java_com_ai_assistance_operit_pi_RescueNativeBridge_nativ
             json!({"ok": false, "error": "chatId is not open"}),
         );
     };
-    enqueue_prompt(&mut env, controller, chat_id, prompt, images, request_id)
+    enqueue_prompt(
+        &mut env, controller, chat_id, prompt, images, request_id, None,
+    )
 }
 
 fn enqueue_prompt(
@@ -1250,7 +1390,14 @@ fn enqueue_prompt(
     prompt: String,
     images: Vec<ImageContent>,
     request_id: String,
+    account_grant: Option<String>,
 ) -> jstring {
+    if controller.account_grant.is_some() != account_grant.is_some() {
+        return json_response(
+            env,
+            json!({"ok": false, "error": "provider changed; reopen the session"}),
+        );
+    }
     if controller
         .busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1258,12 +1405,14 @@ fn enqueue_prompt(
     {
         return json_response(env, json!({"ok": false, "error": "session is busy"}));
     }
+    controller.cancelled.store(false, Ordering::Release);
     if controller
         .command_tx
         .send(SessionCommand::Prompt {
             prompt,
             images,
             request_id: request_id.clone(),
+            account_grant,
         })
         .is_err()
     {
@@ -1415,13 +1564,15 @@ pub extern "system" fn Java_com_ai_assistance_operit_pi_RescueNativeBridge_nativ
 mod tests {
     use super::*;
 
-    fn direct_provider_config() -> SessionConfig {
+    pub(super) fn direct_provider_config() -> SessionConfig {
         SessionConfig {
             chat_id: "chat-test".to_string(),
             provider: "deepseek".to_string(),
             api: "openai-completions".to_string(),
             model: "deepseek-chat".to_string(),
             base_url: "https://api.deepseek.com/v1/chat/completions".to_string(),
+            account_version: None,
+            account_locale: String::new(),
             api_key: "test-key".to_string(),
             headers: HashMap::new(),
             system_prompt: "You are helpful.".to_string(),
@@ -1617,5 +1768,84 @@ mod tests {
         }));
         assert!(matches!(result, Err(pi::sdk::Error::Aborted)));
         assert!(saw_aborted_end.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn android_tool_rejection_and_cancellation_do_not_redispatch() {
+        let chat = "fixture-denied-cancelled-tool";
+        let turn = "fixture-turn";
+        let spec = direct_provider_config().tools.remove(0);
+        let proxy = Arc::new(AndroidToolProxy {
+            chat_id: chat.into(),
+            spec,
+        });
+        active_requests()
+            .lock()
+            .unwrap()
+            .insert(chat.into(), ActiveRequest::new(turn.into()));
+        let run = |id: &'static str| {
+            let proxy = Arc::clone(&proxy);
+            std::thread::spawn(move || {
+                futures::executor::block_on(proxy.execute(id, json!({"path":"fixture"}), None))
+            })
+        };
+        let wait_for_pending = |id: &str| {
+            let key = bridge_android_tool_request_id(chat, turn, id);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !pending_tools().lock().unwrap().contains_key(&key) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected tool request"
+                );
+                std::thread::yield_now();
+            }
+            key
+        };
+        let denied = run("denied");
+        let key = wait_for_pending("denied");
+        pending_tools()
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .unwrap()
+            .sender
+            .send(
+                parse_android_tool_completion(
+                    r#"{"content":"Permission denied by host fixture","isError":true}"#,
+                )
+                .unwrap(),
+            )
+            .ok()
+            .unwrap();
+        let result = denied.join().unwrap().unwrap();
+        assert!(result.is_error);
+        assert!(text_from_blocks(&result.content).contains("Permission denied"));
+        let replay = futures::executor::block_on(proxy.execute("denied", json!({}), None));
+        assert!(replay.err().unwrap().to_string().contains("duplicate"));
+        assert!(!pending_tools().lock().unwrap().contains_key(&key));
+
+        let cancelled = run("cancelled");
+        let key = wait_for_pending("cancelled");
+        let (command_tx, _rx) = mpsc::channel();
+        let controller = SessionController {
+            chat_id: chat.into(),
+            command_tx,
+            abort: Mutex::new(None),
+            busy: AtomicBool::new(true),
+            cancelled: AtomicBool::new(false),
+            account_grant: None,
+            api_key: String::new(),
+        };
+        assert!(cancel_session(&controller));
+        let result = cancelled.join().unwrap().unwrap();
+        assert!(result.is_error);
+        assert!(!pending_tools().lock().unwrap().contains_key(&key));
+        let late = futures::executor::block_on(proxy.execute("late", json!({}), None));
+        assert!(
+            late.err()
+                .unwrap()
+                .to_string()
+                .contains("missing active request")
+        );
     }
 }

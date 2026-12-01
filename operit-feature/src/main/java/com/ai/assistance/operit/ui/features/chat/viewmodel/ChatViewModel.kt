@@ -197,6 +197,7 @@ class ChatViewModel(
     // Use lazy initialization for exposed properties to avoid circular reference issues
     // API配置相关
     val apiKey: StateFlow<String> by lazy { apiConfigDelegate.apiKey }
+    val rescueAccountSelected: StateFlow<Boolean> by lazy { apiConfigDelegate.rescueAccountSelected }
     val apiEndpoint: StateFlow<String> by lazy { apiConfigDelegate.apiEndpoint }
     val modelName: StateFlow<String> by lazy { apiConfigDelegate.modelName }
     val apiProviderType: StateFlow<ApiProviderType> by lazy { apiConfigDelegate.apiProviderType }

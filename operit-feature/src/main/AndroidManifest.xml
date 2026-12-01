@@ -37,6 +37,9 @@
 
     <queries>
         <package android:name="com.ai.assistance.operit.provider" />
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
     </queries>
 
     <application>

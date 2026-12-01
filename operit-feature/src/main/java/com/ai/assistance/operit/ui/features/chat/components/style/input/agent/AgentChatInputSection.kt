@@ -134,6 +134,8 @@ import com.ai.assistance.operit.data.preferences.UserPreferencesManager
 import com.ai.assistance.operit.data.repository.MemoryAutoSaveCandidateRepository
 import com.ai.assistance.operit.rescue.pi.RescueModelConfigStore
 import com.ai.assistance.operit.rescue.pi.RescueModelSelection
+import com.ai.assistance.operit.rescue.ui.RescueAccountProviderEntry
+import com.ai.assistance.operit.rescue.ui.rescueAccountSelection
 import com.ai.assistance.operit.ui.common.icons.MaterialIconNameResolver
 import com.ai.assistance.operit.ui.common.animations.SimpleAnimatedVisibility
 import com.ai.assistance.operit.ui.features.chat.components.AttachmentChip
@@ -245,6 +247,10 @@ fun AgentChatInputSection(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isRescueModelSelection = inputMenuRuntime == "rescue"
+    val selectedRescueAccount = if (isRescueModelSelection) rescueAccountSelection().takeIf { it.active } else null
+    val accountModelLabel = if (selectedRescueAccount != null) {
+        selectedRescueAccount.modelId ?: stringResource(R.string.rescue_account_model_choose)
+    } else null
     val characterCardManager = remember(context) { CharacterCardManager.getInstance(context) }
     val activePromptManager = remember(context) { ActivePromptManager.getInstance(context) }
     val functionalConfigManager = remember(context) { FunctionalConfigManager(context) }
@@ -438,7 +444,7 @@ fun AgentChatInputSection(
             getModelByIndex(config.modelName, validIndex)
         }
     val displayModelName =
-        if (isModelSelectionLockedByCharacterCard) {
+        accountModelLabel ?: if (isModelSelectionLockedByCharacterCard) {
             mappedModelName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.not_selected)
         } else {
             mappedModelName?.takeIf { it.isNotBlank() } ?: currentModelName
@@ -452,7 +458,7 @@ fun AgentChatInputSection(
     val userMessageTokens = remember(userMessage.text) { ChatUtils.estimateTokenCount(userMessage.text) }
 
     val isOverTokenLimit =
-        if (maxTokens > 0) {
+        if (selectedRescueAccount == null && maxTokens > 0) {
             (userMessageTokens + currentWindowSize) > maxTokens
         } else {
             false
@@ -601,6 +607,7 @@ fun AgentChatInputSection(
                 scope.launch {
                     try {
                         rescueModelConfigStore.setActiveSelection(selectedId, modelIndex)
+                        com.ai.assistance.operit.rescue.account.RescueAccountModelStore(context).selectConfigured()
                         showModelSelectorPopup.value = false
                     } finally {
                         isRescueModelSelectionPending = false
@@ -1451,6 +1458,7 @@ fun AgentChatInputSection(
                 popupContainerColor = popupContainerColor,
                 configSummaries = configSummaries,
                 currentConfigMapping = effectiveConfigMapping,
+                 accountModelLabel = accountModelLabel,
                 enableThinkingMode = enableThinkingMode,
                 onToggleThinkingMode = onToggleThinkingMode,
                 thinkingQualityLevel = thinkingQualityLevel,
@@ -1554,6 +1562,7 @@ private fun AgentModelSelectorPopup(
     featureStates: Map<String, Boolean>,
     onToggleFeature: (String) -> Unit,
     inputMenuRuntime: String,
+    accountModelLabel: String?,
     onSelectModel: (String, Int) -> Unit,
     onManageModels: () -> Unit,
     onDismiss: () -> Unit,
@@ -1693,10 +1702,12 @@ private fun AgentModelSelectorPopup(
                                     )
                         },
                     )
+                    if (inputMenuRuntime == "rescue") RescueAccountProviderEntry(onDismiss)
                     AgentModelSelectorItem(
                         popupContainerColor = popupContainerColor,
                         configSummaries = configSummaries,
                         currentConfigMapping = currentConfigMapping,
+                         accountModelLabel = accountModelLabel,
                         onSelectModel = onSelectModel,
                         expanded = true,
                         onExpandedChange = {},
@@ -2036,6 +2047,7 @@ private fun AgentModelSelectorItem(
     popupContainerColor: Color,
     configSummaries: List<ModelConfigSummary>,
     currentConfigMapping: FunctionConfigMapping,
+    accountModelLabel: String?,
     onSelectModel: (String, Int) -> Unit,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
@@ -2132,7 +2144,7 @@ private fun AgentModelSelectorItem(
                 )
             } else {
                 configSummaries.forEach { config ->
-                    val isSelected = config.id == currentConfigMapping.configId
+                    val isSelected = accountModelLabel == null && config.id == currentConfigMapping.configId
                     val modelList = getModelList(config.modelName)
                     val hasMultipleModels = modelList.size > 1
                     val isExpanded = expandedConfigId == config.id

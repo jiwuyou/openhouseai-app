@@ -78,6 +78,8 @@ import com.ai.assistance.operit.data.preferences.UserPreferencesManager
 import com.ai.assistance.operit.data.repository.MemoryAutoSaveCandidateRepository
 import com.ai.assistance.operit.rescue.pi.RescueModelConfigStore
 import com.ai.assistance.operit.rescue.pi.RescueModelSelection
+import com.ai.assistance.operit.rescue.ui.RescueAccountProviderEntry
+import com.ai.assistance.operit.rescue.ui.rescueAccountSelection
 import com.ai.assistance.operit.ui.common.icons.MaterialIconNameResolver
 import com.ai.assistance.operit.ui.features.chat.components.style.input.common.InputMenuToggleHookParams
 import com.ai.assistance.operit.ui.features.chat.components.style.input.common.InputMenuToggleDefinition
@@ -159,6 +161,10 @@ fun ClassicChatSettingsBar(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isRescueModelSelection = inputMenuRuntime == "rescue"
+    val selectedRescueAccount = if (isRescueModelSelection) rescueAccountSelection().takeIf { it.active } else null
+    val accountModelLabel = if (selectedRescueAccount != null) {
+        selectedRescueAccount.modelId ?: stringResource(R.string.rescue_account_model_choose)
+    } else null
     val characterCardManager = remember { CharacterCardManager.getInstance(context) }
     val activePromptManager = remember { ActivePromptManager.getInstance(context) }
     val functionalConfigManager = remember { FunctionalConfigManager(context) }
@@ -261,7 +267,7 @@ fun ClassicChatSettingsBar(
         preferenceProfiles.find { it.id == effectiveCurrentProfileId }?.name ?: stringResource(R.string.not_selected)
     val currentConfig = configSummaries.find { it.id == effectiveCurrentConfigMapping.configId }
     val currentModelName =
-        currentConfig?.let { config ->
+        accountModelLabel ?: currentConfig?.let { config ->
             val validIndex = getValidModelIndex(config.modelName, effectiveCurrentConfigMapping.modelIndex)
             getModelByIndex(config.modelName, validIndex).ifEmpty { stringResource(R.string.not_selected) }
         } ?: stringResource(R.string.not_selected)
@@ -315,6 +321,7 @@ fun ClassicChatSettingsBar(
                 scope.launch {
                     try {
                         rescueModelConfigStore.setActiveSelection(selectedId, modelIndex)
+                        com.ai.assistance.operit.rescue.account.RescueAccountModelStore(context).selectConfigured()
                         showModelDropdown = false
                     } finally {
                         isRescueModelSelectionPending = false
@@ -601,9 +608,11 @@ fun ClassicChatSettingsBar(
                                     }
                                 }
                             ) {
+                            if (isRescueModelSelection) RescueAccountProviderEntry { showMenu = false }
                             ModelSelectorItem(
                                 configSummaries = configSummaries,
                                 currentConfigMapping = effectiveCurrentConfigMapping,
+                                 accountModelLabel = accountModelLabel,
                                 onSelectModel = onSelectModel,
                                 expanded = showModelDropdown,
                                 closeImmediatelyOnSelection = !isRescueModelSelection,
@@ -1633,7 +1642,8 @@ private fun ModelSelectorItem(
     closeImmediatelyOnSelection: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     onManageClick: () -> Unit,
-    onInfoClick: () -> Unit
+    onInfoClick: () -> Unit,
+    accountModelLabel: String? = null,
 ) {
     val context = LocalContext.current
     val showAutoGlmError: () -> Unit = {
@@ -1647,7 +1657,7 @@ private fun ModelSelectorItem(
     val currentConfig = configSummaries.find { it.id == currentConfigMapping.configId }
     var expandedConfigId by remember { mutableStateOf<String?>(null) } // 用于记录当前展开的配置的模型列表
 
-    val currentModelName = currentConfig?.let { config ->
+    val currentModelName = accountModelLabel ?: currentConfig?.let { config ->
         val validIndex = getValidModelIndex(config.modelName, currentConfigMapping.modelIndex)
         getModelByIndex(config.modelName, validIndex)
     } ?: stringResource(R.string.not_selected)
@@ -1700,7 +1710,7 @@ private fun ModelSelectorItem(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 // 只显示选中的模型名称
-                currentConfig?.let { config ->
+                currentConfig?.takeIf { accountModelLabel == null }?.let { config ->
                     val validIndex = getValidModelIndex(config.modelName, currentConfigMapping.modelIndex)
                     val selectedModel = getModelByIndex(config.modelName, validIndex)
                     Text(
@@ -1715,7 +1725,7 @@ private fun ModelSelectorItem(
                             .clearAndSetSemantics {}
                     )
                 } ?: Text(
-                    text = stringResource(R.string.not_selected),
+                    text = accountModelLabel ?: stringResource(R.string.not_selected),
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 2,
@@ -1742,7 +1752,7 @@ private fun ModelSelectorItem(
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 configSummaries.forEach { config ->
-                    val isSelected = config.id == currentConfigMapping.configId
+                    val isSelected = accountModelLabel == null && config.id == currentConfigMapping.configId
                     val modelList = getModelList(config.modelName)
                     val hasMultipleModels = modelList.size > 1
                     val isExpanded = expandedConfigId == config.id

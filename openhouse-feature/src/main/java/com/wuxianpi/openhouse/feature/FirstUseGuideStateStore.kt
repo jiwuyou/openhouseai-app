@@ -7,8 +7,8 @@ internal class FirstUseGuideStateStore(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 
     fun loadStep(): FirstUseGuideOverlay.Step = runCatching {
-        FirstUseGuideOverlay.Step.valueOf(preferences.getString(KEY_STEP, null) ?: "INTRO")
-    }.getOrDefault(FirstUseGuideOverlay.Step.INTRO)
+        FirstUseGuideOverlay.Step.valueOf(preferences.getString(KEY_STEP, null) ?: "BACKGROUND")
+    }.getOrDefault(FirstUseGuideOverlay.Step.BACKGROUND)
 
     fun saveStep(step: FirstUseGuideOverlay.Step) {
         preferences.edit()
