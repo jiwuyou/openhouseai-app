@@ -9,6 +9,7 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -255,7 +256,7 @@ class RescueToolDispatcher private constructor(
                         ) { "APK resource offer is unavailable" }.toJson()
                     )
                 }
-                "runtime_status" -> hostCompletion(OperitHostProvider.operationsOrUnsupported().runtimeStatus())
+                "runtime_status" -> hostCompletion(operationsProvider().runtimeStatus())
                 "connection_test" -> {
                     val url =
                         args.optString("url").trim().ifEmpty { DEFAULT_RUNTIME_HEALTH_URL }
@@ -283,6 +284,8 @@ class RescueToolDispatcher private constructor(
                 "export_logs" -> exportLogs()
                 else -> error("Unknown rescue tool: $toolName")
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
             error(failure.message ?: "$toolName failed", failure)
         }

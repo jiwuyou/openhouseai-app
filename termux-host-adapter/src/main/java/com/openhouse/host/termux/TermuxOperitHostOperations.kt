@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import com.ai.assistance.operit.host.OperitHostOperationResult
+import com.ai.assistance.operit.host.probeWuxianPiRuntimeHealth
 import com.ai.assistance.operit.host.OperitHostCommandResult
 import com.ai.assistance.operit.host.OperitHostOperations
 import com.ai.assistance.operit.host.setup.LoopbackInstallBundleServer
@@ -115,7 +116,7 @@ class TermuxOperitHostOperations(context: Context) : OperitHostOperations {
         pairingScript(baseUrl, token)
 
     override suspend fun runtimeStatus(): OperitHostOperationResult =
-        request("${TermuxOpenHouseHost.DEFAULT_PI_RUNTIME_URL}/health", "runtime_status")
+        probeWuxianPiRuntimeHealth(TermuxOpenHouseHost.DEFAULT_PI_RUNTIME_URL)
 
     override suspend fun readRuntimeDiagnostics(maxBytes: Int): OperitHostOperationResult =
         request("${TermuxOpenHouseHost.DEFAULT_PI_RUNTIME_URL}/health", "read_diagnostics", maxBytes)

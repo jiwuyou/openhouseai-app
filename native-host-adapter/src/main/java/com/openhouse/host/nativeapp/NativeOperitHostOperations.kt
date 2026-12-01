@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import com.ai.assistance.operit.host.OperitHostOperationResult
+import com.ai.assistance.operit.host.probeWuxianPiRuntimeHealth
 import com.ai.assistance.operit.host.OperitHostCommandResult
 import com.ai.assistance.operit.host.OperitHostOperations
 import com.ai.assistance.operit.host.setup.LoopbackInstallBundleServer
@@ -387,7 +388,7 @@ class NativeOperitHostOperations(context: Context) : OperitHostOperations {
         pairingScript(baseUrl, token)
 
     override suspend fun runtimeStatus(): OperitHostOperationResult =
-        request("${NativeOpenHouseHost.DEFAULT_PI_RUNTIME_URL}/health", "runtime_status")
+        probeWuxianPiRuntimeHealth(NativeOpenHouseHost.DEFAULT_PI_RUNTIME_URL)
 
     override suspend fun readRuntimeDiagnostics(maxBytes: Int): OperitHostOperationResult =
         request("${NativeOpenHouseHost.DEFAULT_PI_RUNTIME_URL}/health", "read_diagnostics", maxBytes)

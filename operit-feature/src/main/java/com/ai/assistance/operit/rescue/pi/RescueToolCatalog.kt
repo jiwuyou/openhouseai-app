@@ -264,7 +264,7 @@ class RescueToolCatalog private constructor(
                 definition(
                     name = "runtime_status",
                     description =
-                        "Inspect host availability and whether the WuxianPi Node runtime health endpoint is responding.",
+                        "Read only: check the optional OpenHouse business WuxianPi Node service health. This service starts on demand and is separate from the Pi Agent and DeepSeek account running inside Rescue. Do not use this tool to diagnose Rescue chat, and do not start or repair the business service solely because it is unreachable.",
                 ),
                 definition(
                     name = "connection_test",
